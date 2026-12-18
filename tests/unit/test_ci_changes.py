@@ -130,7 +130,7 @@ class OfflineTests(unittest.TestCase):
                          {'tests': str(tests).lower(), 'builds': str(builds).lower(), 'ref': revision})
 
     def pr_plan(self, api):
-        return changes.plan('pull_request_target', api.event, REPOSITORY, BASE, api)
+        return changes.plan('pull_request', api.event, REPOSITORY, MERGE, api)
 
     def push_plan(self, api, **overrides):
         event = {'ref': 'refs/heads/main', 'before': BEFORE, 'after': AFTER, 'forced': False,
@@ -301,6 +301,11 @@ class PullRequestTests(OfflineTests):
         self.assert_selection(self.pr_plan(api), True, False, MERGE)
         self.assertNotIn(('/git/commits/' + HEAD, {}), api.calls)
         self.assertNotIn(('/git/commits/' + BASE, {}), api.calls)
+
+    def test_run_revision_must_be_the_current_merge_preview(self):
+        api = FakeAPI()
+        with self.assertRaisesRegex(ValueError, 'changed during planning'):
+            changes.plan('pull_request', api.event, REPOSITORY, OTHER, api)
 
     def test_merge_parents_must_be_exact_current_base_then_exact_pr_head(self):
         for parents in ([], [BASE], [HEAD], [HEAD, BASE], [OTHER, HEAD], [BASE, OTHER],
@@ -492,7 +497,7 @@ class PushAndDispatchTests(OfflineTests):
         self.assertEqual(api.calls, [])
 
     def test_unsupported_events_and_invalid_run_revisions_fail_before_api_calls(self):
-        for event_name in ('pull_request', 'schedule', 'issues', 'repository_dispatch', ''):
+        for event_name in ('pull_request_target', 'schedule', 'issues', 'repository_dispatch', ''):
             with self.subTest(event=event_name):
                 api = FakeAPI()
                 with self.assertRaisesRegex(ValueError, 'Unsupported'):
@@ -644,8 +649,8 @@ class MainTests(OfflineTests):
         self.event_path = self.directory / 'event.json'
         self.output_path = self.directory / 'output'
         self.env = {'GITHUB_EVENT_PATH': str(self.event_path), 'GITHUB_OUTPUT': str(self.output_path),
-                    'GITHUB_EVENT_NAME': 'pull_request_target', 'GITHUB_REPOSITORY': REPOSITORY,
-                    'GITHUB_SHA': BASE, 'GH_TOKEN': 'TEST_ONLY_TOKEN_MARKER'}
+                    'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REPOSITORY': REPOSITORY,
+                    'GITHUB_SHA': MERGE, 'GH_TOKEN': 'TEST_ONLY_TOKEN_MARKER'}
 
     def invoke(self, api, *, event=None, event_text=None, env=None, existing=None, error=None):
         self.event_path.write_text(event_text if event_text is not None else

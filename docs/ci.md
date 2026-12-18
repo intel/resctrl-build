@@ -85,12 +85,13 @@ Docker access, on that disposable machine. The gates below keep untrusted code
 away from the job's token and from the project's Actions minutes and
 artifacts, not from a host that outlives the job:
 
-- `pull_request_target` uses the base branch's workflow and planner. Before
-  any PR code is checked out, the planner requires a same-repository,
-  non-draft, open PR, a trusted author association, a human author and
+- `pull_request` runs the PR's own workflow, with a read-only token and no
+  secrets, and a cache scope that `main` never reads. The planner runs from
+  the base branch's checkout. Before the jobs build anything, it requires a
+  same-repository, non-draft, open PR, a trusted author association, a human author and
   current write, maintain or admin permission. It validates the exact merge
-  preview's parents, and checks the PR state again before it hands over the
-  revision to check out.
+  preview's parents, and that the run's commit is that merge preview, and
+  checks the PR state again. The jobs check out the run's own commit.
 - Forks, bots and non-writers are not authorized. Unknown mergeability, a
   changed PR state or an unavailable merge preview fail closed; rerun once
   ready. Bring external contributions in through a reviewed same-repository
@@ -106,8 +107,7 @@ artifacts, not from a host that outlives the job:
 
 Nothing a job produces is an input of another job's build. Jobs share no
 cache: the workflow uses no `actions/cache` and downloads no artifact, so the
-artifacts (packages and build logs) are outputs only, and a job passes the
-planner only the revision to check out. The `main` and tag runs that qualify a
+artifacts (packages and build logs) are outputs only. The `main` and tag runs that qualify a
 release therefore build from the same fresh state as any pull request.
 
 The planner uses only the job's short-lived built-in token, with read-only

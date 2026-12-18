@@ -2,8 +2,8 @@
 name: Integration
 
 on:
-  # Use base-branch policy, never a PR-controlled workflow to authorize this host.
-  pull_request_target:
+  # No pull_request_target: PR code never runs with the base branch's cache scope.
+  pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
@@ -25,7 +25,7 @@ jobs:
   plan:
     name: Select integration checks
     if: >-
-      github.event_name != 'pull_request_target' ||
+      github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
@@ -37,7 +37,6 @@ jobs:
       packages: ${{ steps.changes.outputs.packages }}
       build_matrix: ${{ steps.changes.outputs.build_matrix }}
       package_matrix: ${{ steps.changes.outputs.package_matrix }}
-      ref: ${{ steps.changes.outputs.ref }}
     steps:
       # Only trusted base code handles event metadata.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +64,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
       - name: Integration unit tests
         run: make test
@@ -96,7 +94,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
       - name: Build distribution kernel module only
         env:
@@ -138,7 +135,6 @@ jobs:
       # not reliably undo them, so packages get a full clone of their own.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
           fetch-depth: 0
           path: packages-src
@@ -160,7 +156,7 @@ jobs:
     needs: [plan, tests, os_builds, packages]
     if: >-
       always() &&
-      (github.event_name != 'pull_request_target' ||
+      (github.event_name != 'pull_request' ||
        (!github.event.pull_request.draft &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))

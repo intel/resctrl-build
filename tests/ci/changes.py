@@ -160,7 +160,7 @@ def plan(event_name: str, event: dict, repository: str, revision: str, api) -> d
     revision = sha(revision)
     if event_name == 'workflow_dispatch':
         return outputs(True, True, True, revision, full=True)
-    if event_name == 'pull_request_target':
+    if event_name == 'pull_request':
         if not trusted(event['pull_request'], repository):
             raise ValueError('PR is not eligible for CI')
         number = event['number']
@@ -179,7 +179,9 @@ def plan(event_name: str, event: dict, repository: str, revision: str, api) -> d
             raise ValueError('PR author must currently have repository write access')
         if pr.get('mergeable') is not True:
             raise ValueError('Merge preview unavailable/conflicting; rerun when ready')
-        revision = sha(pr['merge_commit_sha'])
+        # The jobs check out this run's GITHUB_SHA, which must be the merge preview.
+        if sha(pr['merge_commit_sha']) != revision:
+            raise ValueError('PR changed during planning; use the newer run')
         commit = api.get('/git/commits/' + revision)
         if [p['sha'] for p in commit['parents']] != [base, head]:
             raise ValueError('Merge preview does not match current PR base and head')

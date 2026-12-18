@@ -44,7 +44,7 @@ def folded(text):
     return ' '.join(text.strip().removeprefix('>-').split())
 
 
-TRUST_GATE = """github.event_name != 'pull_request_target' ||
+TRUST_GATE = """github.event_name != 'pull_request' ||
     (!github.event.pull_request.draft &&
      github.event.pull_request.head.repo.full_name == github.repository &&
      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))"""
@@ -131,7 +131,7 @@ class CIPolicyTests(unittest.TestCase):
         self.assertEqual(set(self.top), {'name', 'on', 'permissions', 'concurrency', 'jobs'})
         self.assert_block(self.top['name'], 'Integration')
         self.assert_block(self.top['on'], """
-            pull_request_target:
+            pull_request:
               branches: [main]
               types: [opened, synchronize, reopened, ready_for_review]
             push:
@@ -194,7 +194,6 @@ class CIPolicyTests(unittest.TestCase):
             packages: ${{ steps.changes.outputs.packages }}
             build_matrix: ${{ steps.changes.outputs.build_matrix }}
             package_matrix: ${{ steps.changes.outputs.package_matrix }}
-            ref: ${{ steps.changes.outputs.ref }}
         """)
         self.assert_block(self.jobs['plan']['steps'], """
             - uses: actions/checkout@PINNED
@@ -219,7 +218,6 @@ class CIPolicyTests(unittest.TestCase):
         self.assert_block(job['steps'], """
             - uses: actions/checkout@PINNED
               with:
-                ref: ${{ needs.plan.outputs.ref }}
                 persist-credentials: false
             - name: Integration unit tests
               run: make test
@@ -280,7 +278,6 @@ class CIPolicyTests(unittest.TestCase):
         self.assert_block(job['steps'], normalized(f"""
             - uses: {CHECKOUT}
               with:
-                ref: ${{{{ needs.plan.outputs.ref }}}}
                 persist-credentials: false
                 fetch-depth: 0
                 path: packages-src
@@ -321,7 +318,6 @@ class CIPolicyTests(unittest.TestCase):
         self.assert_block(job['steps'], normalized("""
             - uses: actions/checkout@PINNED
               with:
-                ref: ${{ needs.plan.outputs.ref }}
                 persist-credentials: false
             - name: Build distribution kernel module only
               env:
@@ -516,8 +512,7 @@ class AnalysisPolicyTests(unittest.TestCase):
                     self.assertRegex(line, r'@[0-9a-f]{40} # v\d+(\.\d+)*$')
 
     def test_no_workflow_restores_a_cache(self):
-        # The integration workflow's pull_request_target jobs run PR code; a cache
-        # written there would reach the default branch's jobs.
+        # A cache written by PR code must never reach the default branch's jobs.
         for path in sorted((ROOT / '.github/workflows').iterdir()):
             with self.subTest(path=path.name):
                 code = '\n'.join(line for line in path.read_text().splitlines()
