@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Base-branch CI routing: metadata only, never import or execute PR code."""
+"""CI check selection from event metadata; never imports or executes the files it classifies."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 BUILD_FILES = {'tests/ci/build.sh'}
@@ -24,8 +24,6 @@ PR_BUILDS = (('rhel9', 0), ('sles16', 0), ('fedora44', 0), ('azurelinux30', 0),
 # One row per packaging recipe: RPM, SUSE RPM, Debian.
 PR_PACKAGES = ('rhel9', 'sles16', 'ubuntu2604')
 RELEASE_TAG = re.compile(r'refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?)')
-TRUSTED_ASSOCIATIONS = {'OWNER', 'MEMBER', 'COLLABORATOR'}
-WRITE_PERMISSIONS = {'admin', 'maintain', 'write'}
 
 
 def selection(files: list[dict], *, complete: bool = True) -> tuple[bool, bool, bool]:
@@ -124,11 +122,8 @@ def sha(value: str) -> str:
     return value
 
 
-def trusted(pr: dict, repository: str) -> bool:
-    return (pr.get('state') == 'open' and not pr.get('draft', True)
-            and (pr.get('head', {}).get('repo') or {}).get('full_name') == repository
-            and pr.get('user', {}).get('type') == 'User'
-            and pr.get('author_association') in TRUSTED_ASSOCIATIONS)
+def ready(pr: dict) -> bool:
+    return pr.get('state') == 'open' and not pr.get('draft', True)
 
 
 class GitHub:
@@ -161,30 +156,22 @@ def plan(event_name: str, event: dict, repository: str, revision: str, api) -> d
     if event_name == 'workflow_dispatch':
         return outputs(True, True, True, revision, full=True)
     if event_name == 'pull_request':
-        if not trusted(event['pull_request'], repository):
-            raise ValueError('PR is not eligible for CI')
+        if not ready(event['pull_request']):
+            raise ValueError('PR is not open and ready for review')
         number = event['number']
         if type(number) is not int or number < 1:
             raise ValueError('Invalid PR number')
         pr = api.get(f'/pulls/{number}')
-        if not trusted(pr, repository):
-            raise ValueError('PR trust or state changed')
+        if not ready(pr):
+            raise ValueError('PR state changed')
         head = sha(pr['head']['sha'])
-        base = sha(pr['base']['sha'])
         if head != sha(event['pull_request']['head']['sha']):
             raise ValueError('PR event is superseded; use the newer run')
-        login = quote(pr['user']['login'], safe='')
-        permission = api.get(f'/collaborators/{login}/permission')
-        if permission.get('permission') not in WRITE_PERMISSIONS:
-            raise ValueError('PR author must currently have repository write access')
-        if pr.get('mergeable') is not True:
-            raise ValueError('Merge preview unavailable/conflicting; rerun when ready')
-        # The jobs check out this run's GITHUB_SHA, which must be the merge preview.
-        if sha(pr['merge_commit_sha']) != revision:
-            raise ValueError('PR changed during planning; use the newer run')
+        # The run's merge commit must contain the head whose files select the checks.
         commit = api.get('/git/commits/' + revision)
-        if [p['sha'] for p in commit['parents']] != [base, head]:
-            raise ValueError('Merge preview does not match current PR base and head')
+        parents = [p['sha'] for p in commit['parents']]
+        if len(parents) != 2 or parents[1] != head:
+            raise ValueError('Run commit is not a merge of the current PR head')
         files = []
         for page in range(1, 31):  # GitHub caps PR file listings at 3000.
             batch = api.get(f'/pulls/{number}/files', per_page=100, page=page)
@@ -195,8 +182,7 @@ def plan(event_name: str, event: dict, repository: str, revision: str, api) -> d
         complete = type(count) is int and len(files) == count and len(files) < 3000
         tests, builds, packages = selection(files, complete=complete)
         current = api.get(f'/pulls/{number}')
-        if (not trusted(current, repository) or current['head']['sha'] != head
-                or current['base']['sha'] != base or current['merge_commit_sha'] != revision):
+        if not ready(current) or current['head']['sha'] != head:
             raise ValueError('PR changed during planning; use the newer run')
         return outputs(tests, builds, packages, revision, full=False)
     if event_name == 'push':
@@ -242,7 +228,7 @@ def main() -> int:
               f"packages={result['packages']}, ref={result['ref']}")
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        print('CI planning failed; no revision authorized. Check event, access and merge preview.',
+        print('CI planning failed. Check the event and the PR state.',
               file=sys.stderr)
         return 1
 

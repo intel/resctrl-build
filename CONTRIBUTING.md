@@ -22,7 +22,7 @@ information to reproduce a failure, but remove credentials and confidential
 host or customer data from logs. Say when a requested measurement is unavailable;
 do not load a module or reboot a shared host just to complete a report.
 
-Open a pull request from a topic branch, linked to the issue. Use `Relates to`
+Open a pull request from a topic branch of your fork, linked to the issue. Use `Relates to`
 for partial work and `Fixes` only when the issue's acceptance criteria are met.
 Explain the integration failure being addressed, the implementation, validation
 and remaining limits. Keep unrelated changes in separate PRs. Submit changes
@@ -31,14 +31,14 @@ through PRs rather than pushing directly to main.
 Merging needs the required **Integration result** check to pass and, for
 changes to the paths in [.github/CODEOWNERS](.github/CODEOWNERS), an approval
 from a code owner other than the author. The rules are listed in
-[Releasing](docs/releasing.md#repository-settings).
+[Releasing](docs/releasing.md#repository-settings). A pull request from a
+fork runs CI without secrets and with a read-only token; if you are not yet a
+collaborator, a maintainer approves each run after reading the diff.
 
-Dependabot proposes updates to the pinned GitHub Actions. Its pull requests
-get no **Integration result**, because the planner rejects bot authors before
-any code reaches the runner. A maintainer reviews the bot's diff (only commit
-SHAs and their version comments may change), pushes the same commit to a
-branch in this repository and opens the pull request as themselves. Base-image
-digests are refreshed with `scripts/update-base-images.sh`.
+Dependabot proposes updates to the pinned GitHub Actions, and its pull
+requests run CI like any other. A maintainer checks that only commit SHAs and
+their version comments change. Base-image digests are refreshed with
+`scripts/update-base-images.sh`.
 
 Each commit needs a DCO `Signed-off-by` trailer, added with `git commit -s`.
 Sign off only work you can certify under the

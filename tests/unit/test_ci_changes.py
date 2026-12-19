@@ -27,7 +27,7 @@ MERGE = '3' * 40
 BEFORE = '4' * 40
 AFTER = '5' * 40
 OTHER = '6' * 40
-FAILURE = 'CI planning failed; no revision authorized. Check event, access and merge preview.\n'
+FAILURE = 'CI planning failed. Check the event and the PR state.\n'
 ROWS = ('rhel9', 'rhel10', 'ubuntu2404', 'ubuntu2604', 'sles16', 'sles161',
         'debian13', 'amazonlinux2023', 'fedora44', 'fedora45', 'azurelinux30')
 PR_BUILD_MATRIX = ('{"include":[{"os":"rhel9","fallback":0},{"os":"sles16","fallback":0},'
@@ -54,7 +54,7 @@ def pull_request():
     return {'state': 'open', 'draft': False, 'author_association': 'MEMBER',
             'head': {'sha': HEAD, 'repo': {'full_name': REPOSITORY}},
             'base': {'sha': BASE}, 'user': {'login': 'contributor', 'type': 'User'},
-            'mergeable': True, 'merge_commit_sha': MERGE, 'changed_files': 1}
+            'changed_files': 1}
 
 
 class FakeAPI:
@@ -66,7 +66,6 @@ class FakeAPI:
         self.pr['changed_files'] = len(self.files)
         self.event = {'number': NUMBER, 'pull_request': deepcopy(self.pr)}
         self.current = None
-        self.permission = {'permission': 'write'}
         self.commit = {'parents': [{'sha': BASE}, {'sha': HEAD}]}
         self.comparison = {'status': 'ahead', 'total_commits': 1, 'files': deepcopy(self.files)}
         self.tag_ref = {'object': {'type': 'commit', 'sha': AFTER}}
@@ -84,9 +83,6 @@ class FakeAPI:
             assert not params, params
             self.pr_reads += 1
             result = self.current if self.pr_reads > 1 and self.current is not None else self.pr
-        elif path.startswith('/collaborators/') and path.endswith('/permission'):
-            assert not params, params
-            result = self.permission
         elif path == '/git/commits/' + MERGE:
             assert not params, params
             result = self.commit
@@ -221,18 +217,22 @@ class ClassificationTests(OfflineTests):
 
 
 class PullRequestTests(OfflineTests):
-    def test_trusted_associations_require_live_write_admin_or_maintain_permission(self):
-        for association, permission in itertools.product(('OWNER', 'MEMBER', 'COLLABORATOR'),
-                                                          ('write', 'admin', 'maintain')):
-            with self.subTest(association=association, permission=permission):
+    def test_any_author_fork_or_bot_is_planned_without_permission_requests(self):
+        authors = {
+            'member': lambda pr: None,
+            'fork': lambda pr: pr['head'].update(repo={'full_name': 'outsider/module'}),
+            'deleted fork': lambda pr: pr['head'].update(repo=None),
+            'bot': lambda pr: pr.update(user={'login': 'dependabot[bot]', 'type': 'Bot'}),
+            'no association': lambda pr: pr.update(author_association='NONE'),
+        }
+        for label, mutate in authors.items():
+            with self.subTest(author=label):
                 api = FakeAPI()
-                api.event['pull_request']['author_association'] = association
-                api.pr['author_association'] = association
-                api.permission = {'permission': permission}
+                for pr in (api.event['pull_request'], api.pr):
+                    mutate(pr)
                 self.assert_selection(self.pr_plan(api), False, False, MERGE)
                 self.assertEqual(api.calls, [
-                    (f'/pulls/{NUMBER}', {}), ('/collaborators/contributor/permission', {}),
-                    ('/git/commits/' + MERGE, {}),
+                    (f'/pulls/{NUMBER}', {}), ('/git/commits/' + MERGE, {}),
                     (f'/pulls/{NUMBER}/files', {'per_page': 100, 'page': 1}),
                     (f'/pulls/{NUMBER}', {}),
                 ])
@@ -242,12 +242,7 @@ class PullRequestTests(OfflineTests):
             'draft': lambda pr: pr.update(draft=True),
             'missing draft': lambda pr: pr.pop('draft'),
             'closed': lambda pr: pr.update(state='closed'),
-            'fork': lambda pr: pr['head'].update(repo={'full_name': 'outsider/module'}),
-            'deleted repository': lambda pr: pr['head'].update(repo=None),
-            'missing repository': lambda pr: pr['head'].pop('repo'),
         }
-        for association in ('NONE', 'CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'MANNEQUIN', ''):
-            mutations['association ' + association] = lambda pr, value=association: pr.update(author_association=value)
         for stage, (label, mutate) in itertools.product(('event', 'live'), mutations.items()):
             with self.subTest(stage=stage, reason=label):
                 api = FakeAPI()
@@ -255,37 +250,6 @@ class PullRequestTests(OfflineTests):
                 with self.assertRaises(ValueError):
                     self.pr_plan(api)
                 self.assertEqual(api.calls, [] if stage == 'event' else [(f'/pulls/{NUMBER}', {})])
-
-    def test_bots_cannot_authorize_code_even_with_trusted_association_and_write_access(self):
-        # A bot can be a collaborator; association/permission alone is not a
-        # human-author check. Both event and live metadata must reject bots.
-        for stage in ('event', 'live', 'both', 'final'):
-            with self.subTest(stage=stage):
-                api = FakeAPI()
-                api.current = deepcopy(api.pr)
-                for pr in {'event': [api.event['pull_request']], 'live': [api.pr],
-                           'both': [api.event['pull_request'], api.pr], 'final': [api.current]}[stage]:
-                    pr['user'] = {'login': 'automation[bot]', 'type': 'Bot'}
-                with self.assertRaises(ValueError, msg='Bot authors must not authorize this runner'):
-                    self.pr_plan(api)
-
-    def test_read_triage_missing_or_unknown_live_permission_is_not_authorization(self):
-        for permission in ({'permission': 'read'}, {'permission': 'triage'}, {'permission': 'none'},
-                           {'permission': 'WRITE'}, {'permission': 'unknown'}, {},
-                           {'permission': None}, {'permissions': {'push': True}}):
-            with self.subTest(permission=permission):
-                api = FakeAPI()
-                api.permission = permission
-                with self.assertRaisesRegex(ValueError, 'write access'):
-                    self.pr_plan(api)
-                self.assertEqual(api.calls, [(f'/pulls/{NUMBER}', {}),
-                                             ('/collaborators/contributor/permission', {})])
-
-    def test_author_login_is_quoted_as_one_api_path_segment(self):
-        api = FakeAPI()
-        api.pr['user']['login'] = 'name/with ?#'
-        self.assert_selection(self.pr_plan(api), False, False, MERGE)
-        self.assertIn(('/collaborators/name%2Fwith%20%3F%23/permission', {}), api.calls)
 
     def test_invalid_pr_numbers_never_reach_the_api(self):
         for number in (0, -1, '17', True, 1.5, None):
@@ -296,61 +260,40 @@ class PullRequestTests(OfflineTests):
                     self.pr_plan(api)
                 self.assertEqual(api.calls, [])
 
-    def test_output_ref_is_verified_merge_not_event_base_or_raw_head(self):
+    def test_output_ref_is_the_run_commit_not_event_base_or_raw_head(self):
         api = FakeAPI([file_entry('tests/unit/test_example.py')])
         self.assert_selection(self.pr_plan(api), True, False, MERGE)
         self.assertNotIn(('/git/commits/' + HEAD, {}), api.calls)
         self.assertNotIn(('/git/commits/' + BASE, {}), api.calls)
 
-    def test_run_revision_must_be_the_current_merge_preview(self):
-        api = FakeAPI()
-        with self.assertRaisesRegex(ValueError, 'changed during planning'):
-            changes.plan('pull_request', api.event, REPOSITORY, OTHER, api)
-
-    def test_merge_parents_must_be_exact_current_base_then_exact_pr_head(self):
-        for parents in ([], [BASE], [HEAD], [HEAD, BASE], [OTHER, HEAD], [BASE, OTHER],
-                        [BASE, HEAD, OTHER], [BASE, 'A' * 40]):
+    def test_run_commit_must_merge_the_current_pr_head(self):
+        for parents in ([], [BASE], [HEAD], [HEAD, BASE], [BASE, OTHER], [BASE, HEAD, OTHER]):
             with self.subTest(parents=parents):
                 api = FakeAPI()
                 api.commit['parents'] = [{'sha': value} for value in parents]
-                with self.assertRaisesRegex(ValueError, 'base and head'):
+                with self.assertRaisesRegex(ValueError, 'current PR head'):
                     self.pr_plan(api)
                 self.assertFalse(any(path.endswith('/files') for path, _ in api.calls))
 
-    def test_merge_validation_uses_live_base_not_stale_event_base(self):
+    def test_base_moving_after_the_run_started_does_not_fail_a_rerun(self):
         api = FakeAPI()
         api.pr['base']['sha'] = OTHER
-        api.commit['parents'] = [{'sha': OTHER}, {'sha': HEAD}]
+        api.current = deepcopy(api.pr)
         self.assert_selection(self.pr_plan(api), False, False, MERGE)
-        self.assertEqual(api.event['pull_request']['base']['sha'], BASE)
 
-    def test_missing_or_invalid_event_head_live_head_and_live_base_are_rejected(self):
-        for field, identity in itertools.product(('event head', 'live head', 'live base'),
+    def test_missing_or_invalid_event_head_and_live_head_are_rejected(self):
+        for field, identity in itertools.product(('event head', 'live head'),
                                                  (None, '', 42, 'main', 'a' * 39, 'A' * 40)):
             with self.subTest(field=field, identity=identity):
                 api = FakeAPI()
                 target = {'event head': api.event['pull_request']['head'],
-                          'live head': api.pr['head'], 'live base': api.pr['base']}[field]
+                          'live head': api.pr['head']}[field]
                 target['sha'] = identity
                 with self.assertRaises(ValueError):
                     self.pr_plan(api)
                 self.assertFalse(any(path.endswith('/files') for path, _ in api.calls))
 
-    def test_unavailable_conflicting_or_missing_merge_preview_is_rejected(self):
-        for mergeable in (False, None, 'true', 1):
-            with self.subTest(mergeable=mergeable):
-                api = FakeAPI()
-                api.pr['mergeable'] = mergeable
-                with self.assertRaisesRegex(ValueError, 'Merge preview'):
-                    self.pr_plan(api)
-        for identity in (None, '', 'refs/pull/17/merge', 'a' * 39, 'A' * 40):
-            with self.subTest(merge_sha=identity):
-                api = FakeAPI()
-                api.pr['merge_commit_sha'] = identity
-                with self.assertRaises(ValueError):
-                    self.pr_plan(api)
-
-    def test_superseded_event_head_is_rejected_before_permission_or_file_requests(self):
+    def test_superseded_event_head_is_rejected_before_commit_or_file_requests(self):
         api = FakeAPI()
         api.pr['head']['sha'] = OTHER
         with self.assertRaisesRegex(ValueError, 'superseded'):
@@ -360,13 +303,8 @@ class PullRequestTests(OfflineTests):
     def test_planner_rechecks_pr_identity_and_trust_after_file_pagination(self):
         mutations = {
             'head': lambda pr: pr['head'].update(sha=OTHER),
-            'base': lambda pr: pr['base'].update(sha=OTHER),
-            'merge': lambda pr: pr.update(merge_commit_sha=OTHER),
             'closed': lambda pr: pr.update(state='closed'),
             'draft': lambda pr: pr.update(draft=True),
-            'fork': lambda pr: pr['head'].update(repo={'full_name': 'outsider/module'}),
-            'deleted repository': lambda pr: pr['head'].update(repo=None),
-            'association': lambda pr: pr.update(author_association='NONE'),
         }
         for label, mutate in mutations.items():
             with self.subTest(change=label):
@@ -720,7 +658,7 @@ class MainTests(OfflineTests):
 
     def test_api_errors_at_every_pr_stage_fail_without_partial_outputs_or_details(self):
         for endpoint, exception in itertools.product(
-                (f'/pulls/{NUMBER}', '/collaborators/contributor/permission',
+                (f'/pulls/{NUMBER}',
                  '/git/commits/' + MERGE, f'/pulls/{NUMBER}/files'),
                 (ValueError, OSError, KeyError, TypeError)):
             with self.subTest(endpoint=endpoint, error=exception.__name__):
@@ -766,14 +704,8 @@ class MainTests(OfflineTests):
                     api.pr['head']['sha'] = OTHER
                 else:
                     api.current = deepcopy(api.pr)
-                    api.current['base']['sha'] = OTHER
+                    api.current['head']['sha'] = OTHER
                 self.assert_failure(self.invoke(api))
-
-    def test_bots_receive_no_outputs_even_with_live_write_permission(self):
-        api = FakeAPI()
-        api.pr['user'] = {'login': 'automation[bot]', 'type': 'Bot'}
-        api.event['pull_request']['user'] = deepcopy(api.pr['user'])
-        self.assert_failure(self.invoke(api))
 
     def test_invalid_json_repository_or_required_environment_fails_closed(self):
         for body in ('{EVENT_BODY_MARKER', ''):
@@ -800,7 +732,7 @@ class MainTests(OfflineTests):
                 result[-1].assert_not_called()
 
     def test_malformed_pr_metadata_fails_closed_without_tracebacks_or_outputs(self):
-        for field in ('event pull_request', 'live pull_request', 'permission'):
+        for field in ('event pull_request', 'live pull_request', 'run commit'):
             with self.subTest(field=field):
                 api = FakeAPI()
                 if field == 'event pull_request':
@@ -808,7 +740,7 @@ class MainTests(OfflineTests):
                 elif field == 'live pull_request':
                     api.pr = None
                 else:
-                    api.permission = None
+                    api.commit = None
                 self.assert_failure(self.invoke(api))
 
     def test_malformed_push_metadata_fails_closed_without_tracebacks_or_outputs(self):

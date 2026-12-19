@@ -17,7 +17,7 @@
 /docker/            @cmcantalupo @jaywsk
 /.dockerignore      @cmcantalupo @jaywsk
 
-# Workflow and planner that authorize code on the CI runners
+# Workflows and the CI planner: a PR's own copies run on its CI
 /.github/           @cmcantalupo @jaywsk
 /tests/ci/          @cmcantalupo @jaywsk
 

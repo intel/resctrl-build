@@ -2,7 +2,8 @@
 name: Integration
 
 on:
-  # No pull_request_target: PR code never runs with the base branch's cache scope.
+  # Not pull_request_target: GitHub blocks it on public repositories, and it
+  # would run PR code in the default branch's cache scope.
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -24,11 +25,7 @@ concurrency:
 jobs:
   plan:
     name: Select integration checks
-    if: >-
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
@@ -38,12 +35,11 @@ jobs:
       build_matrix: ${{ steps.changes.outputs.build_matrix }}
       package_matrix: ${{ steps.changes.outputs.package_matrix }}
     steps:
-      # Only trusted base code handles event metadata.
+      # The run's own planner: it selects checks; it is not a security gate.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
-      - name: Select paths and authorize exact revision
+      - name: Select checks
         id: changes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -154,12 +150,7 @@ jobs:
   result:
     name: Integration result
     needs: [plan, tests, os_builds, packages]
-    if: >-
-      always() &&
-      (github.event_name != 'pull_request' ||
-       (!github.event.pull_request.draft &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
