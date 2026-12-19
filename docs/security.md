@@ -430,10 +430,13 @@ short:
   no job can affect a later one. Builds run with `--no-cache`, in a buildx
   builder that the job creates. No self-hosted runner is used, and a test
   fails on a `self-hosted` label.
-- Pull requests run through `pull_request_target`, with the base branch's
-  workflow and planner. The planner authorizes only open, non-draft pull
-  requests from a branch of this repository, by human authors with write
-  access. Forks and bots get no CI.
+- Pull requests run through `pull_request`, never `pull_request_target`, so
+  their code runs in a cache scope of its own. Every open, non-draft PR gets
+  CI, from forks and bots too. GitHub gives a fork's PR no secrets and a
+  read-only token, and a maintainer approves an outside contributor's runs.
+  The reviewed workflow requests a read-only token and references no
+  secrets, but a PR from a branch of this repository can edit the workflow,
+  subject to repository and organization controls.
 - The reviewed workflow's token permissions are read-only, it uses no
   repository secrets, and every action is pinned to a full commit hash.
   [tests/unit/test_ci_policy.py](../tests/unit/test_ci_policy.py) enforces

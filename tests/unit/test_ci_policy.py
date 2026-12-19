@@ -44,10 +44,7 @@ def folded(text):
     return ' '.join(text.strip().removeprefix('>-').split())
 
 
-TRUST_GATE = """github.event_name != 'pull_request_target' ||
-    (!github.event.pull_request.draft &&
-     github.event.pull_request.head.repo.full_name == github.repository &&
-     contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))"""
+DRAFT_GATE = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
 BUILD_GATE = """always() && needs.plan.result == 'success' &&
     needs.plan.outputs.builds == 'true' &&
     (needs.tests.result == 'success' || needs.tests.result == 'skipped')"""
@@ -131,7 +128,7 @@ class CIPolicyTests(unittest.TestCase):
         self.assertEqual(set(self.top), {'name', 'on', 'permissions', 'concurrency', 'jobs'})
         self.assert_block(self.top['name'], 'Integration')
         self.assert_block(self.top['on'], """
-            pull_request_target:
+            pull_request:
               branches: [main]
               types: [opened, synchronize, reopened, ready_for_review]
             push:
@@ -166,10 +163,11 @@ class CIPolicyTests(unittest.TestCase):
                                   {'plan': '5', 'tests': '10', 'os_builds': '90', 'packages': '120',
                                    'result': '5'}[name])
 
-    def test_pr_gates_are_automatic_same_repo_nondraft_trusted_associations(self):
-        self.assertEqual(folded(self.jobs['plan']['if']), folded(TRUST_GATE))
-        self.assertEqual(folded(self.jobs['result']['if']),
-                         'always() && (' + folded(TRUST_GATE) + ')')
+    def test_only_drafts_skip_so_the_planner_fails_ineligible_prs_closed(self):
+        # A skipped required check passes; the planner's PR policy must fail instead.
+        self.assertEqual(folded(self.jobs['plan']['if']), DRAFT_GATE)
+        self.assertEqual(folded(self.jobs['result']['if']), f'always() && ({DRAFT_GATE})')
+        self.assertNotIn('author_association', self.workflow)
         self.assertNotRegex(self.workflow, r'(?i)\blabels?\b|inputs\.self_hosted')
 
     def test_release_tag_filter_admits_exactly_the_tags_the_planner_accepts(self):
@@ -187,21 +185,19 @@ class CIPolicyTests(unittest.TestCase):
                 self.assertEqual(admitted, tag in releases)
                 self.assertEqual(bool(planner.RELEASE_TAG.fullmatch('refs/tags/' + tag)), tag in releases)
 
-    def test_planner_uses_trusted_base_and_step_scoped_ephemeral_token(self):
+    def test_planner_runs_from_the_run_commit_with_a_step_scoped_token(self):
         self.assert_block(self.jobs['plan']['outputs'], """
             tests: ${{ steps.changes.outputs.tests }}
             builds: ${{ steps.changes.outputs.builds }}
             packages: ${{ steps.changes.outputs.packages }}
             build_matrix: ${{ steps.changes.outputs.build_matrix }}
             package_matrix: ${{ steps.changes.outputs.package_matrix }}
-            ref: ${{ steps.changes.outputs.ref }}
         """)
         self.assert_block(self.jobs['plan']['steps'], """
             - uses: actions/checkout@PINNED
               with:
-                ref: ${{ github.event.pull_request.base.sha || github.sha }}
                 persist-credentials: false
-            - name: Select paths and authorize exact revision
+            - name: Select checks
               id: changes
               env:
                 GH_TOKEN: ${{ github.token }}
@@ -219,7 +215,6 @@ class CIPolicyTests(unittest.TestCase):
         self.assert_block(job['steps'], """
             - uses: actions/checkout@PINNED
               with:
-                ref: ${{ needs.plan.outputs.ref }}
                 persist-credentials: false
             - name: Integration unit tests
               run: make test
@@ -280,7 +275,6 @@ class CIPolicyTests(unittest.TestCase):
         self.assert_block(job['steps'], normalized(f"""
             - uses: {CHECKOUT}
               with:
-                ref: ${{{{ needs.plan.outputs.ref }}}}
                 persist-credentials: false
                 fetch-depth: 0
                 path: packages-src
@@ -305,7 +299,8 @@ class CIPolicyTests(unittest.TestCase):
         for name, step in first.items():
             with self.subTest(job=name):
                 self.assertTrue(step.startswith(f'- uses: {CHECKOUT}'))
-                options = re.findall(r'^\s+(path|fetch-depth): (.*)$', step, re.M)
+                # No ref: every job builds the run's own commit, never one chosen at run time.
+                options = re.findall(r'^\s+(path|fetch-depth|ref): (.*)$', step, re.M)
                 self.assertEqual(options, [('fetch-depth', '0'), ('path', 'packages-src')]
                                  if name == 'packages' else [])
 
@@ -321,7 +316,6 @@ class CIPolicyTests(unittest.TestCase):
         self.assert_block(job['steps'], normalized("""
             - uses: actions/checkout@PINNED
               with:
-                ref: ${{ needs.plan.outputs.ref }}
                 persist-credentials: false
             - name: Build distribution kernel module only
               env:
@@ -516,8 +510,7 @@ class AnalysisPolicyTests(unittest.TestCase):
                     self.assertRegex(line, r'@[0-9a-f]{40} # v\d+(\.\d+)*$')
 
     def test_no_workflow_restores_a_cache(self):
-        # The integration workflow's pull_request_target jobs run PR code; a cache
-        # written there would reach the default branch's jobs.
+        # A cache written by PR code must never reach the default branch's jobs.
         for path in sorted((ROOT / '.github/workflows').iterdir()):
             with self.subTest(path=path.name):
                 code = '\n'.join(line for line in path.read_text().splitlines()

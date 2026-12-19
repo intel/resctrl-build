@@ -184,4 +184,6 @@ new repository, and after a move:
     break-glass role.
 - `v*` tag ruleset: only maintainers create tags; no updates or deletion.
 - Actions setting: require actions to be pinned to a full-length commit SHA.
+- Actions setting: require approval for fork pull request workflows from all
+  outside collaborators.
 - `gh api repos/<owner>/<repo>/codeowners/errors` reports no errors.

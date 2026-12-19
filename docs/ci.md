@@ -19,7 +19,7 @@ uses hardware. Runtime qualification stays with the
 
 | Job | Runs | When |
 |---|---|---|
-| Select integration checks | [tests/ci/changes.py](../tests/ci/changes.py) decides what this change needs and authorizes the exact revision | Always first |
+| Select integration checks | [tests/ci/changes.py](../tests/ci/changes.py) decides what this change needs | Always first, except on draft PRs |
 | Integration unit tests | `make test` and `python3 tests/check-pmt-fallback.py` | When tests are selected |
 | OS build | The `module` target of a row's Dockerfile, with `W=1` | When builds are selected, and selected tests passed |
 | Packages | A row's `install-test` and `packages` targets; uploads no package | When packages are selected, and selected tests passed |
@@ -49,7 +49,9 @@ The planner unions these rules over all changed files:
 
 Renames count both the old and the new path, and deletions count too. PR
 file lists are paginated; an empty or truncated comparison selects
-everything. An API or trust error fails planning; it never becomes a
+everything. The PR's live file list matches the run's merge commit only while
+the PR's base is that commit's first parent, so a rerun after the base moved
+selects everything. An API or trust error fails planning; it never becomes a
 successful skip. The planner prints the selections and the exact revision,
 but not file lists or tokens.
 
@@ -82,19 +84,32 @@ machine that GitHub discards when the job ends (see [Runners](#runners)). No
 self-hosted runner exists, and no workflow may name one. Repository tests and
 build commands run as the runner's account, which has passwordless sudo and
 Docker access, on that disposable machine. The gates below keep untrusted code
-away from the job's token and from the project's Actions minutes and
-artifacts, not from a host that outlives the job:
+away from privileged tokens, secrets and `main`'s cache, not from a host that
+outlives the job:
 
-- `pull_request_target` uses the base branch's workflow and planner. Before
-  any PR code is checked out, the planner requires a same-repository,
-  non-draft, open PR, a trusted author association, a human author and
-  current write, maintain or admin permission. It validates the exact merge
-  preview's parents, and checks the PR state again before it hands over the
-  revision to check out.
-- Forks, bots and non-writers are not authorized. Unknown mergeability, a
-  changed PR state or an unavailable merge preview fail closed; rerun once
-  ready. Bring external contributions in through a reviewed same-repository
-  branch, not a label that grants a fork access.
+- Pull requests run on `pull_request`, never `pull_request_target`: GitHub
+  blocks `pull_request_target` on public repositories by default, and it
+  would run PR code in `main`'s cache scope. A `pull_request` run uses the
+  workflow and the planner from the run's own merge commit, in a cache scope
+  that `main` never reads. The reviewed workflow requests a read-only token
+  and references no secrets. A PR from a branch of this repository can edit
+  the workflow to change both, subject to repository and organization
+  controls, and to skip the planner; review of workflow and CI changes is the
+  control ([.github/CODEOWNERS](../.github/CODEOWNERS)).
+- Every pull request gets CI: from a fork or a branch of this repository, by
+  any author, bots included. For a fork's PR, GitHub withholds secrets and
+  grants only read access, whatever its workflow requests, and asks a
+  maintainer to approve the runs of an outside contributor (see
+  [Repository settings](releasing.md#repository-settings)). Read the diff
+  before approving: the PR's code runs as root on a disposable runner with
+  network access.
+- The planner selects the checks; it is not a security gate. It plans only
+  open, non-draft PRs, checks that the run's commit merges the current PR
+  head, and checks the PR state again after listing the files. A planning
+  failure fails **Integration result** rather than skipping it (a skipped
+  required check passes). A superseded run fails; the newer run checks the
+  PR. Every job checks out the run's own commit; no job checks out a revision
+  chosen at run time.
 - Anyone with write access can still run any code on a hosted runner by
   pushing a branch with an edited workflow to a trigger that runs the pushed
   ref (**Run workflow**, a tag). The reviewed workflow requests a read-only
@@ -106,8 +121,7 @@ artifacts, not from a host that outlives the job:
 
 Nothing a job produces is an input of another job's build. Jobs share no
 cache: the workflow uses no `actions/cache` and downloads no artifact, so the
-artifacts (packages and build logs) are outputs only, and a job passes the
-planner only the revision to check out. The `main` and tag runs that qualify a
+artifacts (packages and build logs) are outputs only. The `main` and tag runs that qualify a
 release therefore build from the same fresh state as any pull request.
 
 The planner uses only the job's short-lived built-in token, with read-only
@@ -322,8 +336,8 @@ a false positive in Code Scanning with a reason so later scans keep it marked.
 Two facts about the Integration workflow explain its
 alerts, and
 [test_ci_policy.py](../tests/unit/test_ci_policy.py) keeps them true: it
-restores no cache and downloads no artifact, and its planner authorizes the
-revision that the other jobs check out (see
+restores no cache and downloads no artifact, and every job checks out the
+run's own commit (see
 [Trust boundary](#trust-boundary)).
 
 To run ShellCheck locally, use `bash tests/ci/shellcheck.sh`. To run CodeQL
