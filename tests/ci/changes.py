@@ -184,6 +184,9 @@ def plan(event_name: str, event: dict, repository: str, revision: str, api) -> d
         current = api.get(f'/pulls/{number}')
         if not ready(current) or current['head']['sha'] != head:
             raise ValueError('PR changed during planning; use the newer run')
+        if (sha(pr['base']['sha']) != parents[0]
+                or sha(current['base']['sha']) != parents[0]):
+            tests, builds, packages = True, True, True
         return outputs(tests, builds, packages, revision, full=False)
     if event_name == 'push':
         ref = event.get('ref')

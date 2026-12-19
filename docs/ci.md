@@ -49,7 +49,9 @@ The planner unions these rules over all changed files:
 
 Renames count both the old and the new path, and deletions count too. PR
 file lists are paginated; an empty or truncated comparison selects
-everything. An API or trust error fails planning; it never becomes a
+everything. The PR's live file list matches the run's merge commit only while
+the PR's base is that commit's first parent, so a rerun after the base moved
+selects everything. An API or trust error fails planning; it never becomes a
 successful skip. The planner prints the selections and the exact revision,
 but not file lists or tokens.
 

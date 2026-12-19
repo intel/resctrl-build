@@ -275,11 +275,25 @@ class PullRequestTests(OfflineTests):
                     self.pr_plan(api)
                 self.assertFalse(any(path.endswith('/files') for path, _ in api.calls))
 
-    def test_base_moving_after_the_run_started_does_not_fail_a_rerun(self):
+    def test_base_moving_after_the_run_started_runs_every_check_on_a_rerun(self):
+        for label, first, second in (('before planning', OTHER, OTHER),
+                                     ('during pagination', BASE, OTHER),
+                                     ('first read only', OTHER, BASE)):
+            with self.subTest(base_moved=label):
+                api = FakeAPI()
+                api.pr['base']['sha'] = first
+                api.current = deepcopy(api.pr)
+                api.current['base']['sha'] = second
+                result = self.pr_plan(api)
+                self.assert_selection(result, True, True, MERGE)
+                self.assertEqual(result['packages'], 'true')
+
+    def test_unchanged_base_keeps_the_docs_only_selection(self):
         api = FakeAPI()
-        api.pr['base']['sha'] = OTHER
         api.current = deepcopy(api.pr)
-        self.assert_selection(self.pr_plan(api), False, False, MERGE)
+        result = self.pr_plan(api)
+        self.assert_selection(result, False, False, MERGE)
+        self.assertEqual(result['packages'], 'false')
 
     def test_missing_or_invalid_event_head_and_live_head_are_rejected(self):
         for field, identity in itertools.product(('event head', 'live head'),
