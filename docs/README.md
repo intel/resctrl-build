@@ -10,6 +10,7 @@ They are grouped by reader.
 |---|---|
 | [Packages](packages.md) | Build, install and remove the native package for your kernel; package names, contents, versions and source releases |
 | [Usage](usage.md) | Load and unload the module, `rdt=` options and AET events, checks, Secure Boot, differences from the kernel's resctrl, troubleshooting |
+| [Experimental features](experimental.md) | Opt-in prototypes built with `EXPERIMENTAL=`, one directory each: how to build, order and load them |
 | [Status](status.md) | Tested targets, what is verified, what is not done yet |
 | [Support](support.md) | Support tiers, the supported distributions, scope, and when to use the kernel's own resctrl instead |
 | [Security guide](security.md) | What a build trusts, where the module's code comes from, what the module changes about resctrl's security, recommendations and known limitations |

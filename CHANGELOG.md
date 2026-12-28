@@ -6,6 +6,16 @@ follow the rules in [Releasing](docs/releasing.md#versioning).
 
 ## [Unreleased]
 
+### Added
+
+- A framework for opt-in experimental features, one directory each in
+  `experimental/<name>/`. `make EXPERIMENTAL=a,b` applies their patches and
+  builds their code, and the `experimental=` module parameter enables them at
+  load. An enabled feature taints the kernel with `TAINT_CRAP` (`C`). Every
+  build has that parameter; it is empty by default. No feature is
+  shipped, and packages never contain one
+  ([Experimental features](docs/experimental.md)).
+
 ## [1.0.0] - 2026-12-10
 
 First release, `v1.0.0`.

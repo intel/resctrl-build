@@ -1,9 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# Usage: sync-upstream.sh <linux-checkout> [<rev> [<kernfs-rev>]]
+# Usage: sync-upstream.sh [--experimental <a,b>] <linux-checkout> [<rev> [<kernfs-rev>]]
 # kernfs may come from a different revision, e.g. the target kernel's own, or
 # from a directory holding fs/kernfs and include/linux/kernfs.h of a
-# distribution's kernel source.
+# distribution's kernel source. --experimental applies the named features'
+# patches last, in that order; without it no feature is applied.
 set -euo pipefail
 # Keep shell queue ordering identical to the checksum helper's sorted paths.
 export LC_ALL=C
@@ -11,12 +12,28 @@ export LC_ALL=C
 python=${RESCTRL_BUILD_PYTHON:-python3}
 
 usage() {
-	echo "Usage: $0 <linux-checkout> [<rev> [<kernfs-rev>]]" >&2
+	echo "Usage: $0 [--experimental <a,b>] <linux-checkout> [<rev> [<kernfs-rev>]]" >&2
 	exit 2
 }
 
 baseline=linux
+experimental=
+experimental_set=
+while [[ ${1:-} == --* ]]; do
+	case $1 in
+	--experimental)
+		[[ $# -ge 2 && -z $experimental_set ]] || usage
+		experimental=$2
+		experimental_set=1
+		shift 2
+		;;
+	*)
+		usage
+		;;
+	esac
+done
 [[ $# -ge 1 && $# -le 3 && $1 != --* ]] || usage
+[[ -z $experimental || $experimental =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]] || usage
 linux=$1
 rev=${2:-HEAD}
 kernfs_rev=${3:-$rev}
@@ -53,7 +70,7 @@ fi
 
 stage=$(mktemp -d "$here/.source-stage.XXXXXX")
 "$python" "$here/scripts/check-source-state.py" prepare "$here" "$stage" \
-	"$baseline" "$source_linux" "$source_rev" "$linux" "$kernfs_rev"
+	"$baseline" "$source_linux" "$source_rev" "$linux" "$kernfs_rev" "$experimental"
 out=$stage/upstream
 files=()
 kernfs_code=()
@@ -112,6 +129,44 @@ for p in "$stage"/patches/pending/*.patch; do
 	printf '%s %s %s\n' "$state" "${p#"$stage/"}" "$(sha256sum "$p" | cut -d ' ' -f1)" >> "$out/PENDING_PATCHES"
 done
 
+# The selected experimental features are the most local layer: they apply to
+# the complete baseline, in the order the user listed them. prepare validated
+# the list, so each name is a staged experimental/<name>/ directory.
+# Everything in the stage outside upstream/: type, mode, path and content.
+outside() {
+	(
+		cd "$stage" || exit 1
+		find . -path ./upstream -prune -o ! -type d -printf '%y %m %p\n' | sort
+		find . -path ./upstream -prune -o -type f -exec sha256sum -- {} + | sort
+	)
+}
+before=$(outside)
+IFS=, read -r -a features <<<"$experimental"
+for feature in ${features[@]+"${features[@]}"}; do
+	for p in "$stage/experimental/$feature"/*.patch; do
+		[[ -e $p ]] || continue
+		if ! patch -d "$stage" -p1 --fuzz=0 --batch --forward --no-backup-if-mismatch < "$p"; then
+			echo "Experimental feature $feature: ${p#"$stage/"} does not apply to the synchronized source." >&2
+			exit 1
+		fi
+		echo "experimental: ${p#"$stage/"}"
+		# prepare checked the patch headers; this checks what patch did after
+		# each file, so the next patch is still the one prepare checked, and
+		# before any staged script runs again.
+		if [[ $(outside) != "$before" ]]; then
+			echo "Experimental feature $feature changed files outside upstream/; its patches may change only upstream/." >&2
+			exit 1
+		fi
+		# Sync writes into upstream/ after this loop: a symlink would redirect that write.
+		if [[ -n $(find "$out" -type l -print -quit) ]]; then
+			echo "Experimental feature $feature created a symlink in upstream/; its patches may not create symlinks." >&2
+			exit 1
+		fi
+	done
+done
+# The records and Kbuild inputs exist even when no feature is selected.
+"$python" "$stage/scripts/check-source-state.py" experimental "$here" "$out" "$experimental"
+
 # Validate the stub's source assumptions after every transformation and patch.
 # This checks imported code without rewriting it; failure leaves no build stamp.
 "$python" "$stage/scripts/check-kernfs-compat.py" "$out"
@@ -165,6 +220,7 @@ else
 fi
 echo "kernfs-source: $kernfs_from" >> "$out/UPSTREAM_TAG"
 echo "baseline: $baseline" >> "$out/UPSTREAM_TAG"
+[[ -z $experimental ]] || echo "experimental: $experimental" >> "$out/UPSTREAM_TAG"
 # select-source.py passes the target kernel that the kernfs selection was made for.
 [[ -z ${RESCTRL_BUILD_TARGET_RELEASE:-} ]] || echo "target: $RESCTRL_BUILD_TARGET_RELEASE" >> "$out/UPSTREAM_TAG"
 "$python" "$stage/scripts/check-source-state.py" publish "$here" "$stage"

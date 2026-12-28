@@ -4,7 +4,8 @@
 
 The kernel's resctrl type is hidden only when it is the built-in one, a
 failed kernfs allocation fails the load, real-time kernels are refused, and
-every failure leaves the kernel's type registered.
+every failure leaves the kernel's type registered. The experimental
+features start before upstream init and are unwound around the scheduler hooks.
 """
 import os
 from pathlib import Path
@@ -127,11 +128,22 @@ static void kfree(const void *p) {}
 static char *kstrdup(const char *s, int gfp) { return NULL; }
 static int resctrl_compat_cacheinfo_init(void) { cacheinfo_inits++; return 0; }
 static void resctrl_compat_cacheinfo_exit(void) {}
+/* The calls that start and unwind upstream and the experimental features, in order. */
+static char calls[128];
+static int fail_x_init, fail_upstream_init;
+static void called(const char *name)
+{
+    assert(strlen(calls) + strlen(name) + 2 < sizeof(calls));
+    strcat(strcat(calls, name), " ");
+}
 static int resctrl_compat_sched_init(void) { return 0; }
-static void resctrl_compat_sched_exit(void) {}
+static void resctrl_compat_sched_exit(void) { called("sched_exit"); }
 static int resctrl_compat_upstream_setup(char *s) { return 0; }
-static int resctrl_compat_upstream_init(void) { return 0; }
-static void resctrl_compat_upstream_exit(void) {}
+static int resctrl_compat_upstream_init(void) { called("upstream_init"); return fail_upstream_init; }
+static void resctrl_compat_upstream_exit(void) { called("upstream_exit"); }
+static int resctrl_x_init(void) { called("x_init"); return fail_x_init; }
+static void resctrl_x_stop(void) { called("x_stop"); }
+static void resctrl_x_exit(void) { called("x_exit"); }
 void resctrl_cpu_detect(struct cpuinfo_x86 *c) {}
 """
 
@@ -167,11 +179,28 @@ int main(void)
     assert(!lookups && registered == &builtin);
     real_time = false;
 
+    /* A failed feature init stopped its features: the scheduler hooks go, then exit. */
+    calls[0] = '\0';
+    fail_x_init = -EINVAL;
+    assert(resctrl_compat_init() == -EINVAL);
+    assert(!strcmp(calls, "x_init sched_exit x_exit ") && registered == &builtin);
+    fail_x_init = 0;
+
+    /* A failed upstream init stops the features before the scheduler hooks go. */
+    calls[0] = '\0';
+    fail_upstream_init = -ENOMEM;
+    assert(resctrl_compat_init() == -ENOMEM);
+    assert(!strcmp(calls, "x_init upstream_init x_stop sched_exit x_exit ") && registered == &builtin);
+    fail_upstream_init = 0;
+
     /* Hidden while loaded, back after unload. */
+    calls[0] = '\0';
+    cacheinfo_inits = 0;
     assert(resctrl_compat_init() == 0);
     assert(!registered && cacheinfo_inits == 1);
     resctrl_compat_exit();
     assert(registered == &builtin);
+    assert(!strcmp(calls, "x_init upstream_init x_stop upstream_exit sched_exit x_exit "));
     return 0;
 }
 """

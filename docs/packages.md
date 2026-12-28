@@ -21,7 +21,7 @@ then, the module refuses to load into the new kernel, including through the
 The module is `resctrl_compat.ko`. Packages are named after what they
 install, a resctrl module, rather than after the project, so the names can
 stay when the module becomes `resctrl.ko` (see
-[Design](design.md#three-kinds-of-code)).
+[Design](design.md#four-kinds-of-code)).
 
 ## Build a package
 

@@ -72,7 +72,10 @@ that, or the load fails. Loading at boot is not part of the tested matrix.
 
 ## Options
 
-The module takes one parameter, `rdt`, in the syntax of the kernel's `rdt=`
+The module takes two parameters, `rdt` and `experimental`. `experimental` is
+empty by default and enables
+[experimental features](experimental.md) that the build includes.
+`rdt` has the syntax of the kernel's `rdt=`
 boot parameter (see `rdt=` in the kernel's
 [kernel-parameters.txt](https://docs.kernel.org/admin-guide/kernel-parameters.html)).
 It turns individual resctrl features on or off, for example:

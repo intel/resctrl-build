@@ -355,6 +355,26 @@ class TemplateTests(unittest.TestCase):
         self.assertIn('cp "$w/buildinfo.env" "$tree/debian/BUILDINFO"', script)
         self.assertIn('/BUILDINFO', (ROOT / 'packaging/install-test.sh').read_text())
 
+    def test_packages_refuse_a_tree_with_experimental_features(self):
+        # The script runs as root in a container: run only its guard, on a fixture tree.
+        script = (ROOT / 'packaging/build-package.sh').read_text()
+        guard = re.search(r'(?m)^! grep .*experimental\.mk.*\n\t.*\n', script)
+        self.assertIsNotNone(guard)
+        with tempfile.TemporaryDirectory() as src:
+            for text, refused in ((None, False), ('RESCTRL_X_FEATURES := \n', False),
+                                  ('RESCTRL_X_FEATURES := a b\n', True)):
+                with self.subTest(text=text):
+                    if text is not None:
+                        (Path(src) / 'upstream').mkdir(exist_ok=True)
+                        (Path(src) / 'upstream/experimental.mk').write_text(text)
+                    result = subprocess.run(
+                        ['bash', '-c', 'set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\n'
+                         + guard.group(0) + 'echo built\n'],
+                        env=dict(os.environ, src=src), capture_output=True, text=True)
+                    self.assertEqual(result.returncode != 0, refused, result.stderr)
+                    if refused:
+                        self.assertIn('experimental features', result.stderr)
+
     def test_multiversion_kmp_files_are_all_kernel_specific(self):
         text = (ROOT / 'packaging/suse/resctrl-kmp.spec.in').read_text()
         self.assertIn('Provides:       multiversion(kernel)', text)

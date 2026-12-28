@@ -10,6 +10,10 @@ STUBS ?= 1
 FORCE_TASK_MAP ?= 0
 # 1: find AET telemetry through PCI DVSEC even if the kernel has the PMT API.
 FORCE_PMT_DVSEC ?= 0
+# Experimental features to build, in the order to apply their patches. Only the
+# command line sets it (see make help); sync records it, and Kbuild builds the
+# recorded list.
+EXPERIMENTAL ?=
 # 0: never synchronize implicitly; build only from the last make sync.
 AUTO_SYNC ?= 1
 # Empty LINUX: fetch only the needed revisions from LINUX_URL into SOURCE_CACHE.
@@ -34,7 +38,7 @@ endif
 # The script needs each origin: only command-line source variables can
 # replace a valid earlier sync.
 VARS := KDIR LINUX LINUX_URL LINUX_REV LINUX_COMMIT KERNFS_REV SOURCE_CACHE AUTO_SYNC \
-	RESCTRL_MODNAME STUBS FORCE_TASK_MAP FORCE_PMT_DVSEC PYTHON \
+	RESCTRL_MODNAME STUBS FORCE_TASK_MAP FORCE_PMT_DVSEC EXPERIMENTAL PYTHON \
 	RESCTRL_BUILD_VERSION DIST_DIR
 SELECT = $(PYTHON) "$(CURDIR)/scripts/select-source.py" $(1) "$(CURDIR)" \
 	$(foreach v,$(VARS),"$(v)=$($(v))" "$(v):$(origin $(v))")

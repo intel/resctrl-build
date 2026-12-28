@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = ROOT / "tests/fixtures/experimental/example"
 BEFORE = "/* start */\nint value = 0;\n/* end */\n"
 AFTER = BEFORE.replace("value = 0", "value = 1")
 
@@ -108,13 +109,30 @@ class SourceSyncTests(unittest.TestCase):
         sha = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
         return path, sha
 
-    def sync(self, source=None, rev=None, kernfs=None):
+    def sync(self, source=None, rev=None, kernfs=None, experimental=None, env=None):
         args = ["bash", str(self.work / "scripts/sync-upstream.sh")]
+        if experimental:
+            args += ["--experimental", experimental]
         if source is None:
             args += [str(self.linux), self.linux_rev, str(kernfs or self.linux_rev)]
         else:
             args += [str(source), rev, str(kernfs or self.linux_kernfs)]
-        return subprocess.run(args, text=True, capture_output=True, check=False)
+        return subprocess.run(args, text=True, capture_output=True, check=False,
+                              env=dict(os.environ, **(env or {})))
+
+    def feature(self, name, *patches, summary="Test feature.", conflicts=(), code=None):
+        """experimental/<name>/ with a feature.json, numbered patches and a descriptor."""
+        directory = self.work / "experimental" / name
+        directory.mkdir(parents=True)
+        (directory / "feature.json").write_text(
+            json.dumps({"summary": summary, "conflicts": list(conflicts)},
+                       ensure_ascii=False), encoding="utf-8")
+        for number, text in enumerate(patches, 1):
+            (directory / f"{number:04d}-hook.patch").write_text(text)
+        (directory / f"{name}.c").write_text(code or f"RESCTRL_X_DEFINE_FEATURE({name});\n")
+        (directory / "feature.h").write_text("")
+        (directory / "README.md").write_text(f"# {name}\n")
+        return directory
 
     def read(self, name):
         return (self.work / "upstream" / name).read_text()
@@ -250,9 +268,13 @@ class SourceSyncTests(unittest.TestCase):
         self.assert_rejected(self.build())
 
     def test_invalid_arguments_do_not_delete_previous_output(self):
+        self.feature("a")
         self.assertEqual(self.sync().returncode, 0)
         previous = self.read("UPSTREAM_TAG")
-        for args in ([], ["--unknown"], [str(self.linux)] * 4):
+        for args in ([], ["--unknown"], [str(self.linux)] * 4, ["--experimental"],
+                     ["--experimental", "a", "--experimental", "a", str(self.linux)],
+                     ["--experimental", "", "--experimental", "a", str(self.linux)],
+                     ["--experimental", "a,", str(self.linux)]):
             result = subprocess.run(["bash", str(self.work / "scripts/sync-upstream.sh"), *args],
                                     text=True, capture_output=True, check=False)
             self.assertEqual(result.returncode, 2, result.stderr)
@@ -752,8 +774,7 @@ class SourceSyncTests(unittest.TestCase):
         result = self.make("help", "LINUX_REV=v7.1")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         for name in ("KDIR", "LINUX", "LINUX_URL", "LINUX_REV", "KERNFS_REV", "SOURCE_CACHE", "AUTO_SYNC",
-                     "STUBS", "FORCE_TASK_MAP",
-                     "FORCE_PMT_DVSEC", "PYTHON"):
+                     "STUBS", "FORCE_TASK_MAP", "FORCE_PMT_DVSEC", "EXPERIMENTAL", "PYTHON"):
             self.assertRegex(result.stdout, rf"\n  {name} = ")
         self.assertIn("LINUX_REV = v7.1  [command line]", result.stdout)
         # Without the kernel's source, help shows make's failure and its instructions.
@@ -827,7 +848,10 @@ class SourceSyncTests(unittest.TestCase):
         self.assert_rejected(self.build())
 
     def test_queue_inventory_and_all_effective_patch_hashes_are_bound(self):
-        for name in ("patches/0000.patch", "patches/pending/0000.patch"):
+        # An unselected feature is still a sync input: editing it needs a sync.
+        (self.work / "experimental/x").mkdir(parents=True)
+        for name in ("patches/0000.patch", "experimental/x/0000.patch", "experimental/x/feature.json",
+                     "patches/pending/0000.patch"):
             with self.subTest(name=name):
                 self.assertEqual(self.sync().returncode, 0)
                 path = self.work / name
@@ -845,6 +869,451 @@ class SourceSyncTests(unittest.TestCase):
         base.write_bytes(before)
         base.unlink()
         self.assert_rejected(self.build())
+
+    def hook_repos(self):
+        """The fixture source gets a hook.h that the experimental patches edit."""
+        with (self.work / "scripts/manifest.txt").open("a") as manifest:
+            manifest.write("fs/resctrl/hook.h hook.h\n")
+        repo = self.linux
+        (repo / "fs/resctrl/hook.h").write_text("#include <x.h>\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=fixture_env())
+        subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-qm",
+                        "hook"], check=True, env=fixture_env())
+        self.linux_rev = subprocess.check_output(["git", "-C", str(self.linux), "rev-parse", "HEAD"],
+                                                 text=True).strip()
+
+    def test_experimental_patches_apply(self):
+        hook = self.feature("hook", "".join(difflib.unified_diff(
+            ["#include <x.h>\n"], ["#include <x.h>\n", "#ifdef HOOK\n", "#endif\n"],
+            "a/upstream/hook.h", "b/upstream/hook.h")))
+        self.hook_repos()
+        result = self.sync(experimental="hook")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.read("hook.h"), "#include <x.h>\n#ifdef HOOK\n#endif\n")
+        self.assertEqual(self.state()["queues"]["experimental"], ["experimental/hook/0001-hook.patch"])
+        self.assertEqual(self.state()["selection"]["experimental"], ["hook"])
+        self.assertEqual(self.build().returncode, 0)
+        patch = hook / "0001-hook.patch"
+        before = patch.read_bytes()
+        patch.write_bytes(before + b"\n")
+        self.assert_rejected(self.build())
+        patch.write_bytes(before)
+        # Without --experimental no feature is applied, whatever is in the tree.
+        self.assertEqual(self.sync().returncode, 0)
+        self.assertEqual(self.read("hook.h"), "#include <x.h>\n")
+        self.assertEqual(self.state()["queues"]["experimental"], [])
+        shutil.rmtree(hook)
+        self.assert_rejected(self.build())
+
+    def two_features(self, **rules):
+        """a edits first.c and b edits second.c, so either order applies."""
+        a = self.feature("a", self.diff("first.c", AFTER, AFTER.replace("start", "start a")),
+                         **rules.get("a", {}))
+        b = self.feature("b", self.diff("second.c", AFTER, AFTER.replace("end", "end b")),
+                         **rules.get("b", {}))
+        return a, b
+
+    def test_selected_features_apply_last_in_listed_order_and_unselected_do_not(self):
+        self.two_features()
+        self.assertEqual(self.sync(experimental="a").returncode, 0)
+        self.assertEqual(self.read("fs/resctrl/first.c"), AFTER.replace("start", "start a"))
+        trees = {}
+        for order in ("a,b", "b,a"):
+            result = self.sync(experimental=order)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            names = order.split(",")
+            applied = [line for line in result.stdout.splitlines() if line.startswith("experimental:")]
+            self.assertEqual(applied, [f"experimental: experimental/{n}/0001-hook.patch" for n in names])
+            self.assertEqual(self.state()["queues"]["experimental"],
+                             [f"experimental/{n}/0001-hook.patch" for n in names])
+            self.assertEqual(self.read("experimental.mk"), "RESCTRL_X_FEATURES := " + " ".join(names) + "\n")
+            header = self.read("include/resctrl_compat/experimental_features.h")
+            self.assertNotIn("#include", header)
+            self.assertIn("#define RESCTRL_X_FOR_EACH(X) " + " ".join(f"X({n})" for n in names) + "\n", header)
+            headers = self.read("include/resctrl_compat/experimental_headers.h")
+            self.assertEqual(headers.count("#include"), 2)
+            self.assertIn(f"experimental: {order}", self.read("UPSTREAM_TAG"))
+            trees[order] = (self.read("fs/resctrl/first.c"), self.read("fs/resctrl/second.c"))
+        self.assertEqual(trees["a,b"], trees["b,a"])
+        self.assertEqual(trees["a,b"], (AFTER.replace("start", "start a"), AFTER.replace("end", "end b")))
+
+    def test_a_feature_may_build_on_the_one_listed_before_it(self):
+        after_a = AFTER.replace("start", "start a")
+        self.feature("a", self.diff("first.c", AFTER, after_a))
+        self.feature("b", self.diff("first.c", after_a, after_a.replace("start a", "start a b")))
+        result = self.sync(experimental="a,b")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.read("fs/resctrl/first.c"), AFTER.replace("start", "start a b"))
+        result = self.sync(experimental="b,a")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Experimental feature b: experimental/b/0001-hook.patch", result.stderr)
+
+    def test_every_sync_writes_the_experimental_records(self):
+        self.assertEqual(self.sync().returncode, 0)
+        self.assertEqual(self.read("experimental.mk"), "RESCTRL_X_FEATURES := \n")
+        header = self.read("include/resctrl_compat/experimental_features.h")
+        self.assertNotIn("#include", header)
+        self.assertIn("#define RESCTRL_X_FOR_EACH(X)\n", header)
+        self.assertNotIn("#include", self.read("include/resctrl_compat/experimental_headers.h"))
+        self.assertFalse((self.work / "upstream/EXPERIMENTAL").exists())
+        self.assertEqual(self.state()["selection"]["experimental"], [])
+        for name in ("experimental.mk", "include/resctrl_compat/experimental_features.h",
+                     "include/resctrl_compat/experimental_headers.h"):
+            with self.subTest(name=name):
+                path = self.work / "upstream" / name
+                path.write_text(path.read_text() + "/* tampered */\n")
+                self.assert_rejected(self.build())
+                self.assertEqual(self.sync().returncode, 0)
+
+    def test_experimental_header_lists_the_features_in_order(self):
+        self.feature("a", self.diff("first.c", AFTER, AFTER.replace("start", "start a")))
+        # A feature without patches is listed too.
+        self.feature("b")
+        result = self.sync(experimental="a,b")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        header = self.read("include/resctrl_compat/experimental_features.h")
+        self.assertIn("#define RESCTRL_X_FOR_EACH(X) X(a) X(b)\n", header)
+        headers = self.read("include/resctrl_compat/experimental_headers.h")
+        self.assertLess(headers.index("experimental/a/feature.h"), headers.index("experimental/b/feature.h"))
+        self.assertNotIn(str(self.work), header + headers)
+        self.assertEqual(self.state()["queues"]["experimental"], ["experimental/a/0001-hook.patch"])
+
+    def test_feature_list_is_validated_before_anything_is_applied(self):
+        self.two_features(a={"conflicts": ["b"]})
+        c = self.feature("c")
+        self.feature("d", conflicts=["missing"])
+        for order, message in (("all", "all is not supported"),
+                               ("missing", "unknown experimental feature 'missing'"),
+                               ("a,a", "'a' is listed twice"),
+                               ("A", "Usage:"),
+                               ("b,a", "cannot be built together")):
+            with self.subTest(order=order):
+                result = self.sync(experimental=order)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((self.work / "upstream").exists())
+        # Features without a conflict build together, and an invalid feature.json is named.
+        self.assertEqual(self.sync(experimental="a,c").returncode, 0)
+        (c / "feature.json").write_text('{"summary": 3}')
+        result = self.sync(experimental="c")
+        self.assertIn("experimental/c/feature.json needs a string", result.stderr)
+
+    def test_failing_feature_patch_names_the_feature_and_patch(self):
+        self.feature("a", self.diff("first.c", BEFORE, BEFORE.replace("start", "start a")))
+        self.assertEqual(self.sync().returncode, 0)
+        result = self.sync(experimental="a")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Experimental feature a: experimental/a/0001-hook.patch", result.stderr)
+        self.assert_rejected(self.build())
+
+    def test_a_failed_sync_does_not_keep_the_feature_list(self):
+        a = self.feature("a", self.diff("first.c", AFTER, AFTER.replace("start", "start a")))
+        sources = {"LINUX": str(self.after), "LINUX_REV": self.after_rev, "KERNFS_REV": self.after_rev}
+        result = self.make(*(f"{k}={v}" for k, v in sources.items()), "EXPERIMENTAL=a")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        # The patch no longer applies: the attempt fails and leaves no buildable state.
+        patch = a / "0001-hook.patch"
+        good = patch.read_text()
+        patch.write_text(self.diff("first.c", BEFORE, BEFORE.replace("start", "start a")))
+        result = self.make()
+        self.assert_rejected(result)
+        self.assertIn("Experimental feature a: experimental/a/0001-hook.patch", result.stderr)
+        self.assertEqual(self.state(), {"status": "failed"})
+        # Plain make synchronizes again, without features: the load then names the rebuild.
+        patch.write_text(good)
+        result = self.make(env=sources)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("no valid source state", result.stdout)
+        self.assertIn("features none", result.stdout)
+        self.assertEqual(self.state()["selection"]["experimental"], [])
+        self.assertNotIn("start a", self.read("fs/resctrl/first.c"))
+
+    def test_empty_list_elements_are_rejected(self):
+        self.feature("a")
+        self.feature("b")
+        sources = [f"LINUX={self.linux}", f"LINUX_REV={self.linux_rev}", f"KERNFS_REV={self.linux_rev}"]
+        self.assertEqual(self.make(*sources, "EXPERIMENTAL=a").returncode, 0)
+        before = self.state()
+        for order in ("a,,b", ",a", "a,", "a, ,b"):
+            with self.subTest(order=order):
+                # A syntax error is a usage error: the previous sync stays valid.
+                result = self.sync(experimental=order)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(self.state(), before)
+                result = self.make(*sources, "EXPERIMENTAL=" + order)
+                self.assert_rejected(result)
+                self.assertIn("must match", result.stderr)
+                self.assertEqual(self.state(), before)
+
+    def test_feature_patches_change_only_upstream(self):
+        # GNU patch and the check after each patch file keep every change inside upstream/.
+        outside, victim = self.root / "outside", self.root / "victim"
+        outside.mkdir()
+        victim.write_text("unchanged\n")
+        hunk = "@@ -1 +1 @@\n-x\n+y\n"
+        create = "--- /dev/null\n+++ b/upstream/link\n@@ -0,0 +1 @@\n+..\n\\ No newline at end of file\n"
+        cases = {f"out{number}": f"--- {old}\n+++ {new}\n@@ -0,0 +1 @@\n+int x;\n" for number, (old, new) in enumerate(
+            (("a/compat/new.c", "b/compat/new.c"), ("/dev/null", "b/compat/new.c"),
+             ("a/scripts/check-source-state.py", "b/scripts/check-source-state.py"),
+             ("a/upstream/../compat/x.c", "b/upstream/../compat/x.c"), ("/dev/null", "b/../../escaped.c"),
+             ("/dev/null", str(self.root / "absolute.c"))))}
+        cases.update({
+            "git_rename": "diff --git a/upstream/fs/resctrl/first.c b/compat/first.c\n"
+                          "similarity index 100%\nrename from upstream/fs/resctrl/first.c\n"
+                          "rename to compat/first.c\n",
+            "git_copy": "diff --git a/upstream/fs/resctrl/first.c b/compat/first.c\n"
+                        "similarity index 100%\ncopy from upstream/fs/resctrl/first.c\n"
+                        "copy to compat/first.c\n",
+            "git_mode": "diff --git a/Kbuild b/Kbuild\nold mode 100644\nnew mode 100755\n",
+            "context": "*** a/Kbuild\n--- b/Kbuild\n***************\n*** 1 ****\n! x\n--- 1 ----\n! y\n",
+            "plus_first": "+++ b/Kbuild\n--- a/Kbuild\n" + hunk,
+            "index": "Index: Kbuild\n--- Kbuild\n+++ Kbuild\n" + hunk,
+            "indented": " --- a/Kbuild\n +++ b/Kbuild\n" + hunk,
+            "quoted": '--- "a/upstream/fs/resctrl/first.c"\n+++ "b/Kbuild"\n' + hunk,
+            "space_prefix": " --- x/compat/new.c\n +++ x/compat/new.c\n" + hunk,
+            "x_prefix": "X--- a/Kbuild\nX+++ b/Kbuild\n" + hunk,
+            "stray_hunk": "Notes.\n@@ -1 +1 @@\n--- /dev/null\n+++ b/compat/evil.c\n@@ -0,0 +1 @@\n+int x;\n",
+            # A symlink, then a write through it in the same patch file.
+            "link_dir": "diff --git a/upstream/out b/upstream/out\nnew file mode 120000\n--- /dev/null\n"
+                        f"+++ b/upstream/out\n@@ -0,0 +1 @@\n+{outside}\n\\ No newline at end of file\n"
+                        "--- /dev/null\n+++ b/upstream/out/pwn.c\n@@ -0,0 +1 @@\n+int x;\n",
+            "link_file": "diff --git a/upstream/f b/upstream/f\nnew file mode 120000\n--- /dev/null\n"
+                         f"+++ b/upstream/f\n@@ -0,0 +1 @@\n+{victim}\n\\ No newline at end of file\n"
+                         "--- a/upstream/f\n+++ b/upstream/f\n@@ -1 +1 @@\n-unchanged\n+changed\n"})
+        # GNU patch makes a symlink from each of these mode forms.
+        for number, mode in enumerate(("new file mode 120000", "new file mode  120000", " new file mode 120000",
+                                       "\tnew file mode 120000", "new file mode 120777",
+                                       "new file mode 100644\nindex 0000000..1111111 120000")):
+            cases[f"mode{number}"] = f"diff --git a/upstream/link b/upstream/link\n{mode}\n" + create
+
+        def tree():
+            skip = (self.work / "upstream", self.work / "experimental")
+            files = sorted(path for path in self.root.rglob("*")
+                           if not any(path == top or top in path.parents for top in skip)
+                           and path not in (self.work / ".source-state.json", self.work / ".source-sync.lock"))
+            return [(path, path.lstat().st_mode, path.is_file() and not path.is_symlink() and path.read_bytes())
+                    for path in files]
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.feature(name, text)
+                before = tree()
+                result = self.sync(experimental=name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"Experimental feature {name}", result.stderr)
+                self.assertFalse((self.work / "upstream").exists())
+                self.assertEqual(tree(), before)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(victim.read_text(), "unchanged\n")
+
+    def test_sync_checks_what_feature_patches_changed(self):
+        self.feature("out", "--- /dev/null\n+++ b/compat/new.c\n@@ -0,0 +1 @@\n+int x;\n")
+        result = self.sync(experimental="out")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Experimental feature out changed files outside upstream/", result.stderr)
+        self.assertFalse((self.work / "upstream").exists())
+        self.assertFalse((self.work / "compat/new.c").exists())
+
+    def test_sync_rejects_a_symlink_that_feature_patches_create(self):
+        # Sync writes upstream/experimental.mk after the patches: a symlink there would redirect it.
+        victim = self.root / "victim"
+        victim.write_text("unchanged\n")
+        self.feature("link", "diff --git a/upstream/experimental.mk b/upstream/experimental.mk\n"
+                             "new file mode 120000\n--- /dev/null\n+++ b/upstream/experimental.mk\n"
+                             f"@@ -0,0 +1 @@\n+{victim}\n\\ No newline at end of file\n")
+        result = self.sync(experimental="link")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Experimental feature link created a symlink in upstream/", result.stderr)
+        self.assertEqual(victim.read_text(), "unchanged\n")
+        self.assertFalse((self.work / "upstream").exists())
+
+    def test_a_selected_feature_needs_feature_h_and_readme(self):
+        for required in ("feature.h", "README.md"):
+            with self.subTest(required=required):
+                name = required[0].lower() + "x"
+                (self.feature(name) / required).unlink()
+                result = self.sync(experimental=name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"experimental feature '{name}' has no experimental/{name}/{required}",
+                              result.stderr)
+                result = self.make(f"EXPERIMENTAL={name}")
+                self.assert_rejected(result)
+                self.assertIn("it is required", result.stderr)
+
+    def test_the_example_feature_syncs(self):
+        shutil.copytree(EXAMPLE, self.work / "experimental/example")
+        result = self.sync(experimental="example")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.read("experimental.mk"), "RESCTRL_X_FEATURES := example\n")
+
+    def test_experimental_from_the_environment_is_ignored_with_a_warning(self):
+        self.feature("a")
+        self.assertEqual(self.sync().returncode, 0)
+        for args in ((), ("AUTO_SYNC=0",), ("sync", f"LINUX={self.linux}", f"LINUX_REV={self.linux_rev}",
+                                             f"KERNFS_REV={self.linux_rev}")):
+            with self.subTest(args=args):
+                result = self.make(*args, env={"EXPERIMENTAL": "a"})
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn("EXPERIMENTAL=a from the environment is ignored; set it on the make command line",
+                              result.stderr)
+                self.assertEqual(self.state()["selection"]["experimental"], [])
+        # The warning shows the value as given, empty elements included.
+        result = self.make(env={"EXPERIMENTAL": "a,,b"})
+        self.assertIn("EXPERIMENTAL=a,,b from the environment is ignored", result.stderr)
+        # The same list as the one make uses gives no warning.
+        self.assertEqual(self.sync(experimental="a").returncode, 0)
+        result = self.make(env={"EXPERIMENTAL": "a"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("from the environment", result.stderr)
+        # An empty value differs from the synchronized list, which make still builds.
+        result = self.make(env={"EXPERIMENTAL": ""})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("EXPERIMENTAL= from the environment is ignored", result.stderr)
+        self.assertEqual(self.state()["selection"]["experimental"], ["a"])
+
+    def test_feature_metadata_is_read_as_utf8_under_the_c_locale(self):
+        summary = "Za\u017c\u00f3\u0142\u0107 g\u0119\u015bl\u0105 \u2014 \u2603"
+        self.feature("a", summary=summary)
+        result = self.sync(experimental="a", env={"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0",
+                                                  "PYTHONCOERCECLOCALE": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        result = self.make("help", env={"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0",
+                                        "PYTHONCOERCECLOCALE": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("  a: Za", result.stdout)
+
+    def test_kbuild_builds_the_synchronized_features_only(self):
+        self.feature("a")
+        self.feature("b")
+        (self.work / "experimental/b/Kbuild").write_text("CFLAGS_experimental/b/b.o += -DB_FRAGMENT\n"
+                                                         "CFLAGS_upstream/fs/resctrl/monitor.o += -DB_MONITOR\n")
+        # make's wildcard cannot take the fixture's path with spaces, nor can a real Kbuild.
+        plain = Path(tempfile.mkdtemp(prefix="resctrl-kbuild-"))
+        self.addCleanup(shutil.rmtree, plain, True)
+        results = {}
+        for order in ("", "b,a"):
+            self.assertEqual(self.sync(experimental=order).returncode, 0)
+            shutil.rmtree(plain / "w", ignore_errors=True)
+            shutil.copytree(self.work, plain / "w")
+            driver = plain / "probe.mk"
+            driver.write_text(f"src := {plain / 'w'}\nsrctree := {self.kdir}\nobjtree := {self.kdir}\n"
+                              f"include {plain / 'w'}/Kbuild\nshow:\n"
+                              "\t@echo OBJS=$($(RESCTRL_MODNAME)-y)\n\t@echo FLAGS=$(ccflags-y) END\n"
+                              "\t@echo FRAGMENT=$(CFLAGS_experimental/b/b.o) END\n"
+                              "\t@echo MONITOR=$(CFLAGS_upstream/fs/resctrl/monitor.o) END\n")
+            run = ["make", "-s", "-f", str(driver), "show"]
+            result = subprocess.run(run, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results[order] = result.stdout
+            # Neither the command line nor the environment can change the synchronized list.
+            for args, env in ((["RESCTRL_X_FEATURES="], {}), (["RESCTRL_X_FEATURES=shadow"], {}),
+                              (["-e"], {"RESCTRL_X_FEATURES": "shadow"})):
+                forced = subprocess.run([*run, *args], text=True, capture_output=True, check=False,
+                                        env={**os.environ, **env})
+                self.assertEqual(forced.returncode, 0, forced.stderr)
+                self.assertEqual(forced.stdout, result.stdout, args)
+        # The framework is in every build; features and their flags only when synchronized.
+        objs = results[""].split("OBJS=")[1].split("\n")[0].split()
+        self.assertEqual([o for o in objs if o.startswith("experimental/")], ["experimental/core.o"])
+        self.assertNotIn("-DB_FRAGMENT", results[""])
+        objs = results["b,a"].split("OBJS=")[1].split("\n")[0].split()
+        self.assertEqual([o for o in objs if o.startswith("experimental/")],
+                         ["experimental/core.o", "experimental/b/b.o", "experimental/a/a.o"])
+        flags = results["b,a"].split("FLAGS=")[1].split()
+        self.assertIn("FRAGMENT=-DB_FRAGMENT END", results["b,a"])
+        # A fragment flag for an upstream object is added to the base flags, not replaced by them.
+        self.assertIn(f"MONITOR=-I{plain / 'w'}/upstream/fs/resctrl -DB_MONITOR END", results["b,a"])
+        self.assertFalse([flag for flag in flags if flag.startswith("-DRESCTRL_X")])
+
+    def test_experimental_is_orthogonal_to_the_source_selection(self):
+        self.feature("a", self.diff("first.c", AFTER, AFTER.replace("start", "start a")))
+        base = [f"LINUX={self.linux}", f"LINUX_REV={self.linux_rev}", f"KERNFS_REV={self.linux_rev}"]
+        result = self.make(*base)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        selection = self.state()["selection"]
+        self.assertEqual(selection["experimental"], [])
+        # Only the list changes: the recorded selection is reused and nothing is fetched.
+        result = self.make("EXPERIMENTAL=a")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("EXPERIMENTAL changed; reusing the last selection", result.stdout)
+        self.assertIn("features a", result.stdout)
+        self.assertEqual(self.state()["selection"], dict(selection, experimental=["a"]))
+        self.assertIn("start a", self.read("fs/resctrl/first.c"))
+        self.assertFalse((self.work / ".cache").exists())
+        # Plain make, an empty environment value and source variables keep the list.
+        for args, env in (([], None), ([], {"EXPERIMENTAL": ""}), (base, None)):
+            result = self.make(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertNotIn("Synchronizing", result.stdout)
+            self.assertEqual(self.state()["selection"]["experimental"], ["a"])
+        result = self.make(f"LINUX={self.after}", f"LINUX_REV={self.after_rev}", f"KERNFS_REV={self.after_rev}")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.read("origin"), "after\n")
+        self.assertEqual(self.state()["selection"]["experimental"], ["a"])
+        # Source variables that select the same sources: the reason is the list.
+        same = [f"LINUX={self.after}", f"LINUX_REV={self.after_rev}", f"KERNFS_REV={self.after_rev}"]
+        result = self.make(*same, "EXPERIMENTAL=")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Synchronizing sources (EXPERIMENTAL changed):", result.stdout)
+        result = self.make(*same, "EXPERIMENTAL=a")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.state()["selection"]["experimental"], ["a"])
+        # AUTO_SYNC=0 rejects a different list but accepts the synchronized one.
+        self.assert_rejected(self.build("EXPERIMENTAL="))
+        self.assertIn("differs from the synchronized list", self.build("EXPERIMENTAL=").stderr)
+        self.assertEqual(self.build("EXPERIMENTAL=a").returncode, 0)
+        # An empty command-line value returns to a build without features.
+        result = self.make("EXPERIMENTAL=")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.state()["selection"]["experimental"], [])
+        self.assertNotIn("start a", self.read("fs/resctrl/first.c"))
+
+    def test_invalid_list_fails_before_fetching_and_keeps_the_state(self):
+        self.assertEqual(self.sync().returncode, 0)
+        before = self.state()
+        result = self.make("EXPERIMENTAL=missing", "LINUX_REV=v7.2")
+        self.assert_rejected(result)
+        self.assertIn("unknown experimental feature 'missing'", result.stderr)
+        self.assertFalse((self.work / ".cache").exists())
+        self.assertEqual(self.state(), before)
+
+    def test_state_without_a_recorded_list_is_read_as_no_features(self):
+        result = self.make(f"LINUX={self.linux}", f"LINUX_REV={self.linux_rev}",
+                           f"KERNFS_REV={self.linux_rev}")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        helper = load("migration_state", self.work / "scripts/check-source-state.py")
+        state = self.state()
+        del state["selection"]["experimental"], state["queues"]["experimental"], state["identity"]
+        state["identity"] = helper.identity(state)
+        (self.work / ".source-state.json").write_text(json.dumps(state))
+        result = self.make()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("reusing the last selection", result.stdout)
+        self.assertEqual(self.state()["selection"]["experimental"], [])
+        self.assertFalse((self.work / ".cache").exists())
+
+    def test_a_deleted_recorded_feature_is_named(self):
+        self.feature("a")
+        self.assertEqual(self.make(f"LINUX={self.linux}", f"LINUX_REV={self.linux_rev}",
+                                   f"KERNFS_REV={self.linux_rev}", "EXPERIMENTAL=a").returncode, 0)
+        shutil.rmtree(self.work / "experimental/a")
+        result = self.make()
+        self.assert_rejected(result)
+        self.assertIn("selected the experimental feature 'a', which no longer exists", result.stderr)
+        result = self.make("EXPERIMENTAL=")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_help_lists_the_features_and_the_recorded_selection(self):
+        self.feature("a", summary="First one.")
+        self.feature("b", summary="Second one.", conflicts=["c"])
+        self.assertEqual(self.sync(experimental="a").returncode, 0)
+        result = self.make("help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("  a: First one.\n", result.stdout)
+        self.assertIn("  b: Second one. Cannot be built with c.\n"
+                      "      Documentation: experimental/b/README.md\n", result.stdout)
+        self.assertIn("  experimental:", result.stdout.split("Last sync:")[1])
+        self.assertIn("features a", result.stdout)
 
     def test_late_permanent_failure_preserves_tree_and_copied_compat(self):
         self.assertEqual(self.sync().returncode, 0)
@@ -1028,6 +1497,7 @@ class SourceSyncTests(unittest.TestCase):
         header.write_text("void kernfs_show(void);\n")
         rename = self.work / "scripts/rename.py"
         original = rename.read_text()
+        self.feature("a")
         for changed in (rename, header):
             with self.subTest(changed=changed.name):
                 rename.write_text(original)
@@ -1035,14 +1505,14 @@ class SourceSyncTests(unittest.TestCase):
                 previous = self.outputs()
                 rename.write_text("import sys\nprint('SYNC_READY', flush=True)\n"
                                   "sys.stdin.readline()\n" + original)
-                proc = subprocess.Popen(["bash", str(self.work / "scripts/sync-upstream.sh"),
-                                         str(self.linux), self.linux_rev, str(target)],
+                proc = subprocess.Popen(["bash", str(self.work / "scripts/sync-upstream.sh"), "--experimental",
+                                         "a", str(self.linux), self.linux_rev, str(target)],
                                         text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
                 try:
                     self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "sync did not start")
                     self.assertEqual(proc.stdout.readline().strip(), "SYNC_READY")
-                    self.assertEqual(self.state()["status"], "in-progress")
+                    self.assertEqual(self.state(), {"status": "in-progress"})
                     self.assertEqual(self.outputs(), previous)
                     self.assert_rejected(self.build())
                     self.assert_rejected(self.direct("modules"))
@@ -1052,7 +1522,7 @@ class SourceSyncTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, stdout + stderr)
                 self.assertIn("changed before publication", stderr)
                 self.assertEqual(self.outputs(), previous)
-                self.assertEqual(self.state()["status"], "failed")
+                self.assertEqual(self.state(), {"status": "failed"})
                 self.assert_rejected(self.build())
 
     def test_publication_refuses_symlink_into_external_compat_tree(self):

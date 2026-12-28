@@ -231,7 +231,7 @@ lines in `compat/` and 300 lines of patches.
 
 | Record | Where | Contents |
 |---|---|---|
-| `upstream/UPSTREAM_TAG` | The checkout, after `make sync` | The resctrl revision and its commit; `kernfs:`, the kernfs label; `kernfs-source:`, the package and version kernfs came from; the baseline; the target kernel release |
+| `upstream/UPSTREAM_TAG` | The checkout, after `make sync` | The resctrl revision and its commit; `kernfs:`, the kernfs label; `kernfs-source:`, the package and version kernfs came from; the baseline; the experimental features, if any (`experimental:`); the target kernel release |
 | `upstream/PENDING_PATCHES` | The checkout, after `make sync` | Each pending patch, whether it was applied or was already present, and its SHA-256 |
 | `PROVENANCE` | The source tarball, and each package's documentation directory | The resctrl-build version and commit, `UPSTREAM_TAG` and the pending patches |
 | Build record (`buildinfo-<distribution>.env`) | Docker build output, and `BUILDINFO` in each package | The base image, the kernel release and packages, the kernel's and the build's compiler, the AET discovery path, the resctrl-build revision, and the resctrl and kernfs sources |
@@ -325,7 +325,8 @@ CI fails a distribution build whose record does not name a source package.
   [taints](https://docs.kernel.org/admin-guide/tainted-kernels.html) the
   kernel as out of tree (`O`), and as unsigned (`E`) where the kernel checks
   module signatures without enforcing them. Distribution support may treat a
-  tainted kernel differently.
+  tainted kernel differently. An enabled experimental feature also sets `C`
+  (`TAINT_CRAP`), which stays until a reboot.
 - **Install scripts.** Installing and removing a package runs only
   `depmod -a <kernel release>`. Nothing loads the module, enables it at boot
   or changes the boot configuration.
@@ -391,8 +392,8 @@ revision with the fixes ([What a build records](#what-a-build-records)).
 
 These stay as in upstream resctrl: the files under `/sys/fs/resctrl`, their
 permissions, the parsing of writes to them, and who may mount the
-filesystem. The module's one parameter, `rdt`, is set by root when the
-module loads, and anyone can read it under
+filesystem. The module's two parameters, `rdt` and `experimental`, are set
+by root when the module loads, and anyone can read them under
 `/sys/module/resctrl_compat/parameters/`.
 
 These change because resctrl runs as a module:
@@ -457,7 +458,7 @@ short:
 | Build | GitHub, the distribution's repositories and the image registries | Whoever controls those services or the network path to them |
 | Build | Docker, and the BuildKit cache mount that keeps the fetched upstream Linux files | Whoever can run builds on the same builder; only builds without `--no-cache` read the cache mount |
 | Install | The package's scripts (`depmod`) | root |
-| Load | `modprobe` or `insmod`, and the `rdt` parameter | root (`CAP_SYS_MODULE`) |
+| Load | `modprobe` or `insmod`, and the `rdt` and `experimental` parameters | root (`CAP_SYS_MODULE`) |
 | Run | `/sys/fs/resctrl`, as in upstream resctrl | root mounts it; then as its file permissions allow |
 | Run | The `sched_switch`, `task_newtask`, `sched_process_exit` and `sched_process_free` probes, and the PCI telemetry mappings | The kernel: on every context switch, task creation, exit and reaping, and when AET counters are read |
 | Run | The `sched_process_free` probe (XArray variant) | The kernel: on every task reap |
@@ -693,10 +694,27 @@ defined in [Response time](releasing.md#response-time).
 
 ## Experimental features
 
-Opt-in experimental features are proposed for a later version. They are
-not in this tree, and this guide covers only the default build. As
-proposed, each is chosen by name when the module is built, is never part of
-the default build, and is outside the guarantees on this page. Some would
-change the module's security properties: for example, `oob` would send each
-new group's RMID and path to the BMC. Each needs its own security review
-before it merges.
+The tree has the framework for opt-in experimental features
+([Experimental features](experimental.md)), but no feature. This guide covers
+only the default build. A feature is opt-in twice: `make EXPERIMENTAL=<name>`
+applies its patches to `upstream/` and builds its code into the module, and
+it stays off until root loads the module with `experimental=<name>`. Packages
+and Dockerfile builds have no features: `packaging/build-package.sh` refuses
+a tree synchronized with one.
+
+A feature's `.c` files run in ring 0, its patches change the copied upstream
+code even when it is off at load, and its optional `Kbuild` fragment is make
+code that runs at build time. A feature can change the module's security
+properties, and it is outside the guarantees on this page. Each feature
+needs its own security review before it merges.
+
+Sync checks that feature patches change only `upstream/`. These checks catch
+mistakes in a patch; they are not a security boundary, because a feature's
+code can do anything that the module can. The review by the owners in
+[.github/CODEOWNERS](../.github/CODEOWNERS) is the control.
+
+Enabling a feature taints the kernel (`C`, `TAINT_CRAP`), so bug reports
+show it.
+
+In every build, the framework parses the `experimental=` parameter. The
+parameter is read-only in sysfs, and a name that was not built fails the load.

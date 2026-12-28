@@ -117,8 +117,10 @@ commit automatically with `git commit -s`.
   [pending queue](patches/pending/README.md), with their original provenance.
   Patches must apply with `--fuzz=0`; partial or
   conflicting pending patches are errors, not permission to edit generated files.
+- An experimental feature is one directory, `experimental/<name>/`; see
+  [experimental/README.md](experimental/README.md).
 - Name and place code by how long it will live, as described in
-  [Design](docs/design.md#three-kinds-of-code): build infrastructure uses the
+  [Design](docs/design.md#four-kinds-of-code): build infrastructure uses the
   project name (`resctrl_build_*`, `RESCTRL_BUILD_*`); changes headed upstream
   use upstream names and style; compatibility code for kernels without them
   goes in [compat/](compat/) (`resctrl_compat_*`, `RESCTRL_COMPAT_*`).

@@ -128,6 +128,7 @@ Set variables on the make command line, e.g. `make KDIR=...`.
 | `RESCTRL_MODNAME` | `resctrl_compat` | The module name, a C identifier. Its log prefix, debugfs directory, trace system and slab caches follow it; see [Design](design.md#naming). |
 | `FORCE_TASK_MAP` | `0` | `1`: XArray task storage even when `task_struct` has the fields. |
 | `FORCE_PMT_DVSEC` | `0` | `1`: PCI DVSEC discovery even when the kernel has the PMT feature-group API, so that path can be tested on any AET system. |
+| `EXPERIMENTAL` | empty | [Experimental features](experimental.md) to build, in the order to apply their patches, e.g. `a,b`. Only the command line sets it; otherwise the last synchronized list is kept. |
 | `STUBS` | `1` | `0`: leave out the replacements for unexported symbols. The module then does not link, which is how `scripts/census-build.sh` and `scripts/census-undef.sh` list the kernel symbols resctrl needs. |
 | `PYTHON` | `python3` | Interpreter for the selection, sync and source-state scripts. |
 | `RESCTRL_BUILD_VERSION` | from git | `make dist`: the tarball version, see [Packages](packages.md). |
@@ -226,7 +227,8 @@ If make reports that the target kernel's source is missing, run the printed
 
 The [tested targets](status.md#tested-targets) record which kernfs each
 distribution kernel used. `upstream/UPSTREAM_TAG` records the resctrl
-revision, kernfs and baseline of the last sync, and the kernel release of
+revision, kernfs and baseline of the last sync, the experimental features
+if any (`experimental:`), and the kernel release of
 `KDIR` when it was readable (`target:`). Its kernfs lines are:
 
 - `kernfs:` the label that the module also prints when it loads: the source
@@ -292,16 +294,26 @@ To build without network access, either:
   set on the make command line selects different sources than the last sync. Source variables you do not set take their defaults.
   A kernfs directory differs when its path, its kernfs files or its `SOURCE`
   record do.
+- `EXPERIMENTAL` is set on the make command line and differs from the last
+  synchronized list. It is not a source variable: make then reuses the last
+  source selection and fetches nothing, and changing source variables keeps
+  the recorded list (see [Experimental features](experimental.md)).
 
 Otherwise make builds the last synchronized sources without a checkout or
 network access. Source variables from the environment are only defaults and
-do not cause a sync. Changing `KDIR` does not either: make warns if the last
-kernfs selection does not fit `KDIR`'s kernel (a `KERNFS_REV` release of
-another version, or distribution kernfs selected for another kernel); run
+do not cause a sync, and `EXPERIMENTAL` from the environment is ignored
+(make warns when it differs from the list in use). A change of `KDIR` does
+not cause a sync either: make warns if the last kernfs selection does not
+fit `KDIR`'s kernel (a `KERNFS_REV` release of another version, or
+distribution kernfs selected for another kernel); run
 `make sync` for the new kernel. `make sync` always synchronizes, with the
 same selection rules, and does not build. With `AUTO_SYNC=0`, make never
 synchronizes: it builds only from a valid earlier sync and rejects source
-variables.
+variables and an `EXPERIMENTAL` that differs from the synchronized list.
+
+Patches apply in this order, all with `--fuzz=0`: `patches/`,
+`patches/pending/`, then each listed experimental feature's
+patches in the listed order.
 
 Synchronization stages copied files, compatibility headers, transformations,
 and patches before publishing them. A failed attempt, including a revision

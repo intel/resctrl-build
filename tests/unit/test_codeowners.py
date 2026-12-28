@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CODEOWNERS = ROOT / ".github/CODEOWNERS"
-REQUIRED = ('/compat/', '/patches/', '/Kbuild', '/Makefile', '/scripts/',
+REQUIRED = ('/compat/', '/patches/', '/experimental/', '/Kbuild', '/Makefile', '/scripts/',
             '/packaging/', '/docker/', '/.dockerignore', '/.github/',
             '/tests/ci/', '/SECURITY.md', '/.github/CODEOWNERS')
 

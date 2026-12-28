@@ -26,6 +26,9 @@ class TaskStorageTests(unittest.TestCase):
         (self.root / "compat/prelude.h").write_bytes(
             (ROOT / "compat/prelude.h").read_bytes())
         (self.root / "compat/kcompat.h").write_text("/* No kernel API needed. */\n")
+        (self.root / "experimental").mkdir()
+        (self.root / "experimental/core.h").write_text(
+            "/* No experimental features. */\n")
 
     def check_storage(self, configs, native, *, force=False, fields=False, closid_only=False):
         code = r'''

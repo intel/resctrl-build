@@ -129,3 +129,22 @@ ccflags-y += -I$(RESCTRL_BUILD_ROOT)/upstream/include \
 
 # define_trace.h re-includes monitor_trace.h via TRACE_INCLUDE_PATH ".".
 CFLAGS_upstream/fs/resctrl/monitor.o := -I$(RESCTRL_BUILD_ROOT)/upstream/fs/resctrl
+
+# The experimental= parameter is in every build. The features sync applied, in
+# order: an optional include, so that make clean works without valid state; a
+# build still needs the integrity check above, so make, make AUTO_SYNC=0 on a
+# make dist tree and direct Kbuild all build exactly what was synchronized.
+# Each feature is one directory: its top-level .c files join the module, and
+# its optional Kbuild may add objects and per-object flags. Last, so that no
+# base assignment above replaces a flag that a fragment adds.
+$(RESCTRL_MODNAME)-y += experimental/core.o
+# The list comes from sync only: drop a value from the command line or the environment.
+override undefine RESCTRL_X_FEATURES
+-include $(RESCTRL_BUILD_ROOT)/upstream/experimental.mk
+ifneq ($(strip $(RESCTRL_X_FEATURES)),)
+define resctrl_x_feature
+$(RESCTRL_MODNAME)-y += $$(patsubst $$(RESCTRL_BUILD_ROOT)/%.c,%.o,$$(wildcard $$(RESCTRL_BUILD_ROOT)/experimental/$(1)/*.c))
+-include $$(RESCTRL_BUILD_ROOT)/experimental/$(1)/Kbuild
+endef
+$(foreach f,$(RESCTRL_X_FEATURES),$(eval $(call resctrl_x_feature,$(f))))
+endif

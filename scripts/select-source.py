@@ -5,8 +5,10 @@
 Usage: select-source.py auto|sync|help <root> NAME=value NAME:origin ...
 
 make passes each variable's value and origin. ``auto`` synchronizes only when
-no valid source state exists, or when source variables set on the make command
-line select different sources. ``sync`` always synchronizes. ``help`` prints
+no valid source state exists, when source variables set on the make command
+line select different sources, or when EXPERIMENTAL set there differs from the
+synchronized list (it is not a source variable: the recorded sources are kept).
+``sync`` always synchronizes. ``help`` prints
 the variables and what they resolve to, without fetching anything.
 
 This script only selects and fetches. scripts/sync-upstream.sh still copies,
@@ -49,6 +51,10 @@ HELP = (
     ("STUBS", "0: omit replacements for unexported symbols (symbol census only)."),
     ("FORCE_TASK_MAP", "1: XArray task storage even if task_struct has the fields."),
     ("FORCE_PMT_DVSEC", "1: PCI DVSEC AET discovery even if the kernel has the PMT API."),
+    ("EXPERIMENTAL", "Experimental features to build, in the order to apply their patches, e.g. "
+                     "a,b. Only the command line sets it; otherwise the last synchronized "
+                     "list is kept. EXPERIMENTAL= on the command line selects none. See the "
+                     "features below."),
     ("PYTHON", "Python 3.6 or later, for the selection, sync and source-state scripts."),
     ("RESCTRL_BUILD_VERSION", "make dist: the tarball version. Empty: from git (packaging/version.sh)."),
     ("DIST_DIR", "make dist: where to write resctrl-build-<version>.tar.gz."),
@@ -412,9 +418,11 @@ class Selection:
         linux = self.linux if self.linux.is_dir() else self.source
         return [str(linux), self.source_sha, kernfs]
 
-    def same_as(self, recorded, helper):
+    def same_as(self, recorded, helper, experimental=()):
         kernfs = recorded.get("kernfs", {})
         if recorded.get("baseline") != self.baseline or recorded.get("revision") != self.source_sha:
+            return False
+        if recorded.get("experimental", []) != list(experimental):
             return False
         if self.kernfs_dir:
             # The directory's name is the kernfs label, so identical files elsewhere are another source.
@@ -422,7 +430,7 @@ class Selection:
                     and kernfs.get("files") == helper.directory_identity(self.kernfs_dir))
         return kernfs.get("revision") == self.kernfs_sha
 
-    def describe(self, values):
+    def describe(self, values, experimental=()):
         def short(sha):
             return f" ({sha[:12]})" if sha else ""
         linux = f"{self.linux} ({self.cache.url})" if self.cache else str(self.linux)
@@ -430,8 +438,66 @@ class Selection:
         lines = [f"  resctrl  {self.source_label}{short(self.source_sha)} from {source}",
                  f"  kernfs   {self.kernfs_label}{short(self.kernfs_sha)}"
                  f"{'' if self.kernfs_dir else ' from ' + linux}: {self.kernfs_reason}",
-                 f"  KDIR     {values['KDIR']}"]
+                 f"  KDIR     {values['KDIR']}",
+                 f"  features {', '.join(experimental) or 'none'}"]
         return "\n".join(lines + [f"  note     {n}" for n in self.notes])
+
+
+def experimental_from(values, origins):
+    """The ordered EXPERIMENTAL list if make's command line set it, else None.
+
+    The environment and the Makefile default do not set it: the list is not a
+    source variable, so it never resets the source selection and vice versa.
+    """
+    if origins.get("EXPERIMENTAL") != "command line":
+        return None
+    return split_names(values.get("EXPERIMENTAL", ""))
+
+
+def split_names(value):
+    """Strict: an empty element ("a,,b") stays, and the validation rejects it."""
+    value = value.strip()
+    return [name.strip() for name in value.split(",")] if value else []
+
+
+def warn_environment(values, origins, names):
+    """EXPERIMENTAL from the environment is ignored; say so when it would differ."""
+    if not origins.get("EXPERIMENTAL", "").startswith("environment"):
+        return
+    value = split_names(values.get("EXPERIMENTAL", ""))
+    # Also an empty value: make still builds the synchronized list.
+    if value != list(names):
+        print(f"resctrl-build: EXPERIMENTAL={','.join(value)} from the environment is ignored; set it on "
+              "the make command line", file=sys.stderr, flush=True)
+
+
+def with_features(args, names):
+    return ["--experimental", ",".join(names), *args] if names else list(args)
+
+
+def printable(text):
+    """Text the terminal can show: Python 3.6 under the C locale has an ASCII stdout."""
+    encoding = sys.stdout.encoding or "ascii"
+    return text.encode(encoding, "replace").decode(encoding)
+
+
+def selected_features(root, helper, commanded, recorded):
+    """The validated ordered feature list to synchronize. Runs before any fetch."""
+    if commanded is not None:
+        try:
+            return helper.validate_experimental(root, commanded)
+        except ValueError as error:
+            raise Failure(str(error)) from None
+    names = list((recorded or {}).get("experimental", []))
+    for name in names:
+        if not (root / "experimental" / name / "feature.json").is_file():
+            raise Failure(f"The last sync selected the experimental feature '{name}', which no longer "
+                          "exists. Run make EXPERIMENTAL=<features> to choose the features again.")
+    try:
+        return helper.validate_experimental(root, names)
+    except ValueError as error:
+        raise Failure(f"The last sync's experimental features are no longer valid: {error}. Run make "
+                      "EXPERIMENTAL=<features> to choose them again.") from None
 
 
 def source_status(root, helper):
@@ -513,22 +579,36 @@ def warn_kdir_mismatch(root, kdir):
 
 def auto(root, values, origins, helper):
     explicit = [v for v in SOURCE_VARS if origins.get(v) == "command line"]
+    commanded = experimental_from(values, origins)
     if values["AUTO_SYNC"] == "0":
         if explicit:
             raise Failure(f"{', '.join(explicit)} need a sync, which AUTO_SYNC=0 disables. "
                           "Run make sync with them first.")
+        current = list((source_status(root, helper)[1] or {}).get("experimental", []))
+        warn_environment(values, origins, current)
+        if commanded is not None:
+            if commanded != current:
+                raise Failure(f"EXPERIMENTAL={','.join(commanded)} differs from the synchronized list "
+                              f"({','.join(current) or 'none'}), which needs a sync that AUTO_SYNC=0 "
+                              "disables. Run make sync with it first.")
         return 0
     status, recorded = source_status(root, helper)
-    if status == "valid" and not explicit:
+    # Validated before any fetch, so a bad list fails fast and leaves the state alone.
+    names = selected_features(root, helper, commanded, recorded)
+    warn_environment(values, origins, names)
+    changed = names != list((recorded or {}).get("experimental", []))
+    if status == "valid" and not explicit and not changed:
         warn_kdir_mismatch(root, Path(values["KDIR"]))
         return 0
-    if status == "stale" and recorded and not explicit:
+    # Stale inputs, or only the feature list changed: the recorded selection is kept and nothing is fetched.
+    if recorded and not explicit and (status == "stale" or (status == "valid" and changed)):
         try:
             args = recorded_args(recorded)
             kernfs = recorded["kernfs"]
             kernfs = kernfs.get("directory") or f"{kernfs['revision'][:12]} from {kernfs['repository']}"
             summary = (f"  resctrl  {recorded['revision'][:12]} from {recorded['repository']}\n"
-                       f"  kernfs   {kernfs}")
+                       f"  kernfs   {kernfs}\n"
+                       f"  features {', '.join(names) or 'none'}")
         except KeyError:
             args = None
         if args:
@@ -539,9 +619,9 @@ def auto(root, values, origins, helper):
                 raise Failure(f"The last sync took kernfs from Linux revision {label}, which make no longer "
                               "selects unless KERNFS_REV names it. Run make sync to take kernfs from the "
                               f"target kernel's own source, or make sync KERNFS_REV={keep} to keep it.")
-            print(f"Synchronizing sources (sync inputs changed; reusing the last selection):\n{summary}",
-                  flush=True)
-            return sync(root, values, args, recorded_line(root, "target"))
+            reason = "sync inputs changed" if status == "stale" else "EXPERIMENTAL changed"
+            print(f"Synchronizing sources ({reason}; reusing the last selection):\n{summary}", flush=True)
+            return sync(root, values, with_features(args, names), recorded_line(root, "target"))
     try:
         selection = Selection(values, root, fetch=True)
     except BaseException:
@@ -550,12 +630,15 @@ def auto(root, values, origins, helper):
         except Failure:
             pass
         raise
-    if status == "valid" and selection.same_as(recorded, helper):
+    if status == "valid" and not changed and selection.same_as(recorded, helper, names):
         return 0
-    reason = {"valid": f"{', '.join(explicit)} select different sources",
-              "stale": "sync inputs changed"}.get(status, "no valid source state")
-    print(f"Synchronizing sources ({reason}):\n{selection.describe(values)}", flush=True)
-    return sync(root, values, selection.args(), selection.release)
+    if status == "valid" and selection.same_as(recorded, helper, recorded.get("experimental", [])):
+        reason = "EXPERIMENTAL changed"  # Source variables on the command line select the same sources.
+    else:
+        reason = {"valid": f"{', '.join(explicit) or 'EXPERIMENTAL'} select different sources",
+                  "stale": "sync inputs changed"}.get(status, "no valid source state")
+    print(f"Synchronizing sources ({reason}):\n{selection.describe(values, names)}", flush=True)
+    return sync(root, values, with_features(selection.args(), names), selection.release)
 
 
 def show_help(root, values, origins, helper):
@@ -569,15 +652,30 @@ def show_help(root, values, origins, helper):
           "the same package version as KDIR. Otherwise make stops with the scripts/fetch-kernfs.sh command\n"
           "that gets the kernel's source: kernfs never comes from an upstream release unless KERNFS_REV\n"
           "names it.\n")
-    print("Sources make would select now:")
-    try:
-        print(Selection(values, root, fetch=False).describe(values))
-    except Failure as error:
-        print("  " + str(error).replace("\n", "\n  "))
     try:
         status, recorded = source_status(root, helper)
     except Failure as error:
         status, recorded = str(error), None
+    print("Experimental features (EXPERIMENTAL=<a,b>; patches apply in the listed order):")
+    features = helper.describe_features(root)
+    for name, summary, conflicts in features:
+        rules = f" Cannot be built with {', '.join(conflicts)}." if conflicts else ""
+        print(printable(f"  {name}: {summary}{rules}"))
+        print(f"      Documentation: experimental/{name}/README.md")
+    if not features:
+        print("  none")
+    print()
+    print("Sources make would select now:")
+    try:
+        names = selected_features(root, helper, experimental_from(values, origins), recorded)
+    except Failure as error:
+        print("  " + str(error).replace("\n", "\n  "))
+    else:
+        try:
+            print(Selection(values, root, fetch=False).describe(values, names))
+        except Failure as error:
+            print("  " + str(error).replace("\n", "\n  "))
+            print(f"  features {', '.join(names) or 'none'}")
     status = {"valid": "valid; make reuses it",
               "stale": "inputs changed; make synchronizes the same sources again",
               "invalid": "none, failed or interrupted; make synchronizes the sources above"}.get(status, status)
@@ -610,10 +708,14 @@ def main():
             return show_help(root, values, origins, helper)
         if action == "auto":
             return auto(root, values, origins, helper)
+        # Read the recorded list before invalidating: make sync keeps it unless EXPERIMENTAL is given.
+        recorded = source_status(root, helper)[1]
+        names = selected_features(root, helper, experimental_from(values, origins), recorded)
+        warn_environment(values, origins, names)
         invalidate(root, helper)
         selection = Selection(values, root, fetch=True)
-        print(f"Synchronizing sources:\n{selection.describe(values)}", flush=True)
-        return sync(root, values, selection.args(), selection.release)
+        print(f"Synchronizing sources:\n{selection.describe(values, names)}", flush=True)
+        return sync(root, values, with_features(selection.args(), names), selection.release)
     except (Failure, OSError, tarfile.TarError) as error:
         print(f"resctrl-build: {error}", file=sys.stderr)
         return 1

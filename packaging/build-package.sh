@@ -29,6 +29,10 @@ die() {
 	exit 1
 }
 
+# Packages never contain experimental features (docs/experimental.md).
+! grep -Eqs '^RESCTRL_X_FEATURES := *[^ ]' "$src/upstream/experimental.mk" ||
+	die "the synchronized tree has experimental features; packages have none: run make sync EXPERIMENTAL="
+
 # render <template> <output> NAME=value...: replaces every @NAME@.
 render() {
 	python3 - "$@" <<-'PY'

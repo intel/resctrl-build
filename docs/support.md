@@ -74,10 +74,12 @@ real-time kernels and guest VMs.
 
 ### Experimental features
 
-Opt-in experimental features are planned for a later version; none are
-implemented in this tree (see [Experimental features](security.md#experimental-features)).
-When introduced, they must be source-only opt-ins, disabled by default in
-release packages and Dockerfiles, and outside the support tiers and step-aside promise.
+The framework for [experimental features](experimental.md) is in the tree;
+no feature is shipped. Features are source-only opt-ins: they are built only
+with `make EXPERIMENTAL=<name>` and enabled only with `experimental=<name>` at
+load. Release packages and Dockerfiles never contain them. They are outside
+the support tiers and the step-aside promise, and each needs its own security
+review (see [Experimental features](security.md#experimental-features)).
 
 ## Do you need resctrl-build?
 
