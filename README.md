@@ -154,6 +154,7 @@ differences from the kernel's resctrl, and troubleshooting.
 | Know what has been tested and what is missing | [Status](docs/status.md) |
 | Know what is supported, and when you do not need it | [Support](docs/support.md) |
 | Understand how it works | [Design](docs/design.md), [DMR AET fallback](docs/dmr-aet.md) |
+| Try the experimental features | [Experimental features](docs/experimental.md) |
 | Assess its security, or report a vulnerability | [Security guide](docs/security.md), [SECURITY.md](SECURITY.md) |
 | Contribute or run the tests | [CONTRIBUTING.md](CONTRIBUTING.md), [Testing](docs/testing.md) |
 | Maintain CI and releases | [CI and releases](docs/ci.md), [Releasing](docs/releasing.md) |

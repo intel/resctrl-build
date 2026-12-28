@@ -204,17 +204,24 @@ static int __init resctrl_compat_init(void)
 	if (!IS_ENABLED(CONFIG_X86_CPU_RESCTRL))
 		resctrl_cpu_detect(&boot_cpu_data);
 
-	ret = resctrl_compat_upstream_init();
+	/* Before upstream init, so that feature hooks in upstream init can see the features. */
+	ret = resctrl_x_init();
 	if (ret)
 		goto err_sched;
+	ret = resctrl_compat_upstream_init();
+	if (ret)
+		goto err_experimental;
 
 	pr_info("resctrl %s, kernfs %s, filesystem type %s, task ids in %s, AET via %s\n",
 		RESCTRL_BUILD_UPSTREAM, RESCTRL_BUILD_KERNFS, RESCTRL_COMPAT_FS_NAME,
 		RESCTRL_COMPAT_TASK_STORAGE, RESCTRL_COMPAT_PMT_DISCOVERY);
 	return 0;
 
+err_experimental:
+	resctrl_x_stop();
 err_sched:
 	resctrl_compat_sched_exit();
+	resctrl_x_exit();
 err_cacheinfo:
 	resctrl_compat_cacheinfo_exit();
 err_kernfs:
@@ -225,8 +232,10 @@ err_kernfs:
 
 static void __exit resctrl_compat_exit(void)
 {
+	resctrl_x_stop();
 	resctrl_compat_upstream_exit();
 	resctrl_compat_sched_exit();
+	resctrl_x_exit();
 	resctrl_compat_cacheinfo_exit();
 	resctrl_compat_destroy_kernfs();
 	resctrl_compat_restore_builtin();

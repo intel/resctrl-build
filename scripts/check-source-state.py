@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import shutil
 import signal
 import subprocess
@@ -34,11 +35,16 @@ LOCK = ".source-sync.lock"
 INPUTS = ("scripts/manifest.txt", "scripts/sync-upstream.sh", "scripts/rename.py",
           "scripts/check-kernfs-compat.py", "scripts/check-source-state.py",
           "scripts/select-source.py", "Makefile", "Kbuild")
+FEATURE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 # Linux's "make clean" patterns for files written beside objects, minus the
 # generated .c/.h names that could be mistaken for copied sources.
 KBUILD_OUTPUTS = ("*.[aios]", "*.cmd", "*.d", "*.su", ".*.tmp", ".tmp_*", "*.dwo",
                   "*.lst", "*.ll", "*.gcno", "*.symtypes", "*.c.[012]*.*",
                   "*.o.thinlto.bc", "*.long-type-*.txt", "*.rsi")
+# Written by every sync, with or without experimental features.
+EXPERIMENTAL_OUTPUTS = ("upstream/experimental.mk",
+                        "upstream/include/resctrl_compat/experimental_features.h",
+                        "upstream/include/resctrl_compat/experimental_headers.h")
 
 
 def digest(path):
@@ -65,19 +71,119 @@ def identity(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def feature_directories(root):
+    base = root / "experimental"
+    return sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+
+
+def read_feature(root, name):
+    """The validated feature.json of experimental/<name>, as a dict."""
+    if name == "all":
+        raise ValueError("EXPERIMENTAL=all is not supported; list the features in the order to apply "
+                         "them (see make help)")
+    if not FEATURE_NAME.fullmatch(name):
+        raise ValueError(f"experimental feature name '{name}' must match [a-z][a-z0-9_]*")
+    path = root / "experimental" / name / "feature.json"
+    if not path.is_file():
+        raise ValueError(f"unknown experimental feature '{name}': there is no experimental/{name}/"
+                         "feature.json (see make help)")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"experimental/{name}/feature.json is not valid JSON: {error}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), str):
+        raise ValueError(f"experimental/{name}/feature.json needs a string \"summary\"")
+    value = data.setdefault("conflicts", [])
+    if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+        raise ValueError(f"experimental/{name}/feature.json: \"conflicts\" must be a list of feature names")
+    return data
+
+
+def check_required_files(sources, name):
+    """feature.h is included by the build, and README.md is the user documentation."""
+    for required in ("feature.h", "README.md"):
+        if not (sources / "experimental" / name / required).is_file():
+            raise ValueError(f"experimental feature '{name}' has no experimental/{name}/{required}: "
+                             "it is required (see experimental/README.md)")
+
+
+def validate_experimental(root, names, sources=None):
+    """Check an ordered feature list. The list is validated, never reordered.
+
+    feature.h and README.md are not sync inputs, so a staged root looks for
+    them in the source tree, sources.
+    """
+    names = list(names)
+    metadata = {}
+    for name in names:
+        if name in metadata:
+            raise ValueError(f"experimental feature '{name}' is listed twice; list it once")
+        metadata[name] = read_feature(root, name)
+    for name in names:
+        for other in metadata[name]["conflicts"]:
+            if other in metadata:
+                raise ValueError(f"experimental features {name} and {other} cannot be built together: "
+                                 "drop one of them")
+    for name in names:
+        check_required_files(sources or root, name)
+    return names
+
+
+def describe_features(root):
+    """(name, summary, conflicts) of every feature directory, for make help."""
+    result = []
+    for directory in feature_directories(root):
+        try:
+            data = read_feature(root, directory.name)
+            result.append((directory.name, data["summary"], data["conflicts"]))
+        except ValueError as error:
+            result.append((directory.name, f"invalid: {error}", []))
+    return result
+
+
 def inputs(root):
     names = set(INPUTS)
     for queue in ("patches", "patches/pending"):
         names.update(str(p.relative_to(root)) for p in (root / queue).glob("*.patch"))
+    # Every feature, selected or not: editing one requires a sync, like the other inactive queues.
+    for directory in feature_directories(root):
+        for pattern in ("feature.json", "*.patch"):
+            names.update(str(p.relative_to(root)) for p in directory.glob(pattern))
     # Changing the queue inventory requires sync.
     return {name: digest(root / name) for name in sorted(names)}
 
 
-def queues(root, baseline):
+def queues(root, baseline, experimental=()):
     permanent = sorted((root / "patches").glob("*.patch"))
     return {"permanent": [str(p.relative_to(root)) for p in permanent],
             "pending": [str(p.relative_to(root))
-                        for p in sorted((root / "patches/pending").glob("*.patch"))]}
+                        for p in sorted((root / "patches/pending").glob("*.patch"))],
+            "experimental": [str(p.relative_to(root)) for name in experimental
+                             for p in sorted((root / "experimental" / name).glob("*.patch"))]}
+
+
+def write_experimental(out, names):
+    """The Kbuild list and the header of the selected features, in order."""
+    out = Path(out)
+    include = out / "include/resctrl_compat"
+    include.mkdir(parents=True, exist_ok=True)
+    files = {
+        out / "experimental.mk": "RESCTRL_X_FEATURES := " + " ".join(names) + "\n",
+        include / "experimental_features.h":
+            "/* Generated by sync: the selected experimental features, in order. */\n"
+            "#ifndef _RESCTRL_X_FEATURES_H\n#define _RESCTRL_X_FEATURES_H\n"
+            "#define RESCTRL_X_FOR_EACH(X)" + "".join(f" X({name})" for name in names) + "\n"
+            "#endif\n",
+        # core.h includes this one after its declarations.
+        include / "experimental_headers.h":
+            "/* Generated by sync: the feature.h of each selected experimental feature. */\n"
+            "#ifndef _RESCTRL_X_HEADERS_H\n#define _RESCTRL_X_HEADERS_H\n"
+            + "".join(f'#include "../../../experimental/{name}/feature.h"\n' for name in names)
+            + "#endif\n",
+    }
+    for path, text in files.items():
+        path.write_text(text, encoding="utf-8")
+
 
 
 def compat_files(root):
@@ -121,7 +227,7 @@ def generated(root):
         if p.is_file() and not any(fnmatch.fnmatchcase(p.name, pattern)
                                    for pattern in KBUILD_OUTPUTS):
             paths.append(str(p.relative_to(root)))
-    for required in ("upstream/UPSTREAM_TAG", "upstream/PENDING_PATCHES"):
+    for required in ("upstream/UPSTREAM_TAG", "upstream/PENDING_PATCHES", *EXPERIMENTAL_OUTPUTS):
         if required not in paths:
             raise ValueError(f"missing generated metadata: {required}")
     for name in paths:
@@ -135,7 +241,7 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
-def prepare(root, stage, baseline, source, revision, linux, kernfs):
+def prepare(root, stage, baseline, source, revision, linux, kernfs, experimental=()):
     snapshot = inputs(root)
     compat_files(root)  # Reject escaping destinations before copying anything.
     for name in snapshot:
@@ -144,14 +250,15 @@ def prepare(root, stage, baseline, source, revision, linux, kernfs):
         shutil.copy2(root / name, target)
     if inputs(stage) != snapshot:
         raise ValueError("sync inputs changed while staging")
+    experimental = validate_experimental(stage, experimental, root)
     target = ({"directory": str(Path(kernfs).resolve()),
                "files": directory_identity(kernfs)} if Path(kernfs).is_dir() else
               {"repository": str(Path(linux).resolve()), "revision": kernfs})
     state = {"version": 1, "status": "ready", "inputs": snapshot,
              "selection": {"baseline": baseline,
                            "repository": str(Path(source).resolve()), "revision": revision,
-                           "kernfs": target},
-             "queues": queues(stage, baseline)}
+                           "kernfs": target, "experimental": experimental},
+             "queues": queues(stage, baseline, experimental)}
     write_json(stage / STATE, state)
 
 
@@ -207,7 +314,9 @@ def check(root):
     baseline = state["selection"]["baseline"]
     if baseline != "linux":
         raise ValueError("unknown synchronized baseline")
-    if inputs(root) != state["inputs"] or queues(root, baseline) != state["queues"]:
+    # State written before experimental features existed selected none.
+    experimental = state["selection"].get("experimental", [])
+    if inputs(root) != state["inputs"] or queues(root, baseline, experimental) != state["queues"]:
         raise ValueError("stale sync inputs/patch queues; synchronize again")
     if generated(root) != state["generated"]:
         raise ValueError("stale or missing generated source; synchronize again")
@@ -219,7 +328,7 @@ def interrupted(signum, frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "publish", "check", "build"))
+    parser.add_argument("action", choices=("prepare", "publish", "check", "build", "experimental"))
     parser.add_argument("root", type=Path)
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -246,8 +355,13 @@ def main():
                 raise ValueError("sync lock does not match this source tree")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.action == "prepare":
-                stage, baseline, source, revision, linux, kernfs = args.args
-                prepare(root, Path(stage), baseline, source, revision, linux, kernfs)
+                stage, baseline, source, revision, linux, kernfs, *experimental = args.args
+                # Strict: an empty element ("a,,b") fails the name check.
+                names = experimental[0].split(",") if experimental and experimental[0] else []
+                prepare(root, Path(stage), baseline, source, revision, linux, kernfs, names)
+            elif args.action == "experimental":
+                out, names = args.args
+                write_experimental(out, names.split(",") if names else [])
             else:
                 signal.signal(signal.SIGTERM, interrupted)
                 signal.signal(signal.SIGHUP, interrupted)

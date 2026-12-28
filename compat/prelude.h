@@ -131,5 +131,6 @@ int resctrl_compat_security_kernfs_init_security(struct resctrl_compat_kernfs_no
 
 /* Last: it includes kernel headers, which must see the redirects above. */
 #include "kcompat.h"
+#include "../experimental/core.h"
 
 #endif

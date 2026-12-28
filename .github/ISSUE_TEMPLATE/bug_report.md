@@ -29,7 +29,7 @@ disruptive hardware operations merely to fill in this report. -->
 - Compiler and version; target build-tree path (`KDIR`):
 - Build/sync commands and overrides: `RESCTRL_MODNAME`, `STUBS`, `FORCE_TASK_MAP`,
   `FORCE_PMT_DVSEC`, `LINUX`, `LINUX_URL`, `LINUX_REV`, `KERNFS_REV`,
-  `AUTO_SYNC` (`make help` shows them all):
+  `AUTO_SYNC`, `EXPERIMENTAL` (`make help` shows them all):
 
 ## Runtime environment (if applicable)
 

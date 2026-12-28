@@ -4,6 +4,7 @@
 # Runs in ring 0, or changes upstream kernel code
 /compat/            @cmcantalupo @jaywsk
 /patches/           @cmcantalupo @jaywsk
+/experimental/      @cmcantalupo @jaywsk
 /Kbuild             @cmcantalupo @jaywsk
 
 # Chooses and transforms the source compiled into the module
